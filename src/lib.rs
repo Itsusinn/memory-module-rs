@@ -22,17 +22,34 @@ use winapi::shared::ntdef::{CHAR, LPCSTR, LPTSTR};
 type LPCTSTR = *const CHAR;
 
 pub type HMEMORYMODULE = *const c_void;
+
 pub type HMEMORYRSRC = *const c_void;
 pub type HCUSTOMMODULE = *const c_void;
 
 pub type custom_alloc_fn = extern "C" fn(LPVOID, SIZE_T, DWORD, DWORD, *mut c_void) -> LPVOID;
 pub type custom_free_fn = extern "C" fn(LPVOID, SIZE_T, DWORD, *mut c_void) -> BOOL;
 pub type custom_load_library_fn = extern "C" fn(LPCSTR, *mut c_void) -> HCUSTOMMODULE;
-pub type custom_get_proc_address_fn =
-    extern "C" fn(HCUSTOMMODULE, LPCSTR, *mut c_void) -> FARPROC;
+pub type custom_get_proc_address_fn = extern "C" fn(HCUSTOMMODULE, LPCSTR, *mut c_void) -> FARPROC;
 pub type custom_free_library_fn = extern "C" fn(HCUSTOMMODULE, *mut c_void);
 
 extern "C" {
+    /// Load and register a DLL using a caller-provided UTF-16 basename.
+    ///
+    /// The name must contain 1..=200 ASCII letters, digits, underscores or hyphens.
+    /// A unique base-address suffix and ".dll" are appended. Windows 10/11 x64
+    /// MSVC only. Static TLS and thread notifications are unsupported.
+    /// Release with MemoryFreeLibrary after all callers and native references end.
+    ///
+    /// # Safety
+    /// Data must point to size readable bytes containing a trusted, compatible DLL.
+    /// Name must point to a readable NUL-terminated UTF-16 string.
+    #[cfg(feature = "module-registration")]
+    pub fn MemoryLoadLibraryRegistered(
+        data: *const c_void,
+        size: size_t,
+        name: *const u16,
+    ) -> HMEMORYMODULE;
+
     /// Load exe/dll from memory location with the given size.
     ///
     /// All dependencies are resolved using default LoadLibrary/GetProcAddress

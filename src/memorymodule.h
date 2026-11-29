@@ -52,6 +52,10 @@ typedef void (*CustomFreeLibraryFunc)(HCUSTOMMODULE, void *);
  * calls through the Windows API.
  */
 HMEMORYMODULE MemoryLoadLibrary(const void *, size_t);
+#ifdef MODULE_REGISTRATION
+/* Name is a NUL-terminated ASCII basename in UTF-16, without extension. */
+HMEMORYMODULE MemoryLoadLibraryRegistered(const void *, size_t, LPCWSTR);
+#endif
 
 /**
  * Load EXE/DLL from memory location with the given size using custom dependency

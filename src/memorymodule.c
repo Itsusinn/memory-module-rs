@@ -34,6 +34,9 @@
 #include <winnt.h>
 #include <stddef.h>
 #include <tchar.h>
+#ifdef MODULE_REGISTRATION
+#include "module_registration.h"
+#endif
 #ifdef DEBUG_OUTPUT
 #include <stdio.h>
 #endif
@@ -77,7 +80,7 @@ typedef struct POINTER_LIST {
 } POINTER_LIST;
 #endif
 
-typedef struct {
+typedef struct MEMORYMODULE {
     PIMAGE_NT_HEADERS headers;
     unsigned char *codeBase;
     HCUSTOMMODULE *modules;
@@ -94,10 +97,44 @@ typedef struct {
     void *userdata;
     ExeEntryProc exeEntry;
     DWORD pageSize;
+#ifdef MODULE_REGISTRATION
+    void *registration;
+    PRUNTIME_FUNCTION exceptionTable;
+#endif
 #ifdef _WIN64
     POINTER_LIST *blockedMemory;
 #endif
 } MEMORYMODULE, *PMEMORYMODULE;
+
+#ifdef MODULE_REGISTRATION
+static BOOL RegisterModule(PMEMORYMODULE module, LPCWSTR name)
+{
+    PIMAGE_DATA_DIRECTORY directory;
+    module->registration = MemoryRegisterModule(module->codeBase, module->headers, name);
+    if (module->registration == NULL) return FALSE;
+    // Unwind metadata must stay registered until after DLL_PROCESS_DETACH.
+    directory = &module->headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    if (directory->Size != 0) {
+        PRUNTIME_FUNCTION table = (PRUNTIME_FUNCTION)(module->codeBase + directory->VirtualAddress);
+        if (!RtlAddFunctionTable(table, (DWORD)(directory->Size / sizeof(*table)), (DWORD64)module->codeBase)) {
+            SetLastError(ERROR_INVALID_DATA);
+            return FALSE;
+        }
+        module->exceptionTable = table;
+    }
+    return TRUE;
+}
+
+static BOOL UnregisterModule(PMEMORYMODULE module)
+{
+    if (!MemoryUnregisterModule(module->registration)) return FALSE;
+    module->registration = NULL;
+    if (module->exceptionTable != NULL) {
+        RtlDeleteFunctionTable(module->exceptionTable);
+    }
+    return TRUE;
+}
+#endif
 
 typedef struct {
     LPVOID address;
@@ -541,13 +578,49 @@ HMEMORYMODULE MemoryLoadLibrary(const void *data, size_t size)
     return MemoryLoadLibraryEx(data, size, MemoryDefaultAlloc, MemoryDefaultFree, MemoryDefaultLoadLibrary, MemoryDefaultGetProcAddress, MemoryDefaultFreeLibrary, NULL);
 }
 
+static HMEMORYMODULE LoadLibraryInternal(const void *, size_t, CustomAllocFunc,
+    CustomFreeFunc, CustomLoadLibraryFunc, CustomGetProcAddressFunc,
+    CustomFreeLibraryFunc, void *, LPCWSTR);
+
 HMEMORYMODULE MemoryLoadLibraryEx(const void *data, size_t size,
+    CustomAllocFunc allocMemory, CustomFreeFunc freeMemory,
+    CustomLoadLibraryFunc loadLibrary, CustomGetProcAddressFunc getProcAddress,
+    CustomFreeLibraryFunc freeLibrary, void *userdata)
+{
+    return LoadLibraryInternal(data, size, allocMemory, freeMemory, loadLibrary,
+        getProcAddress, freeLibrary, userdata, NULL);
+}
+
+#ifdef MODULE_REGISTRATION
+HMEMORYMODULE MemoryLoadLibraryRegistered(const void *data, size_t size, LPCWSTR name)
+{
+    size_t i;
+    if (name == NULL) {
+        SetLastError(ERROR_INVALID_NAME);
+        return NULL;
+    }
+    for (i = 0; i <= 200 && name[i] != 0; ++i) {
+        WCHAR c = name[i];
+        if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+              (c >= L'0' && c <= L'9') || c == L'_' || c == L'-')) break;
+    }
+    if (i == 0 || i > 200 || name[i] != 0) {
+        SetLastError(ERROR_INVALID_NAME);
+        return NULL;
+    }
+    return LoadLibraryInternal(data, size, MemoryDefaultAlloc, MemoryDefaultFree,
+        MemoryDefaultLoadLibrary, MemoryDefaultGetProcAddress,
+        MemoryDefaultFreeLibrary, NULL, name);
+}
+#endif
+
+static HMEMORYMODULE LoadLibraryInternal(const void *data, size_t size,
     CustomAllocFunc allocMemory,
     CustomFreeFunc freeMemory,
     CustomLoadLibraryFunc loadLibrary,
     CustomGetProcAddressFunc getProcAddress,
     CustomFreeLibraryFunc freeLibrary,
-    void *userdata)
+    void *userdata, LPCWSTR registrationName)
 {
     PMEMORYMODULE result = NULL;
     PIMAGE_DOS_HEADER dos_header;
@@ -593,6 +666,15 @@ HMEMORYMODULE MemoryLoadLibraryEx(const void *data, size_t size,
         return NULL;
     }
 
+    if ((size_t)dos_header->e_lfanew > size ||
+        old_header->FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER) ||
+        old_header->FileHeader.NumberOfSections == 0 ||
+        (size_t)((const unsigned char *)IMAGE_FIRST_SECTION(old_header) - (const unsigned char *)data) > size ||
+        old_header->FileHeader.NumberOfSections >
+            (size - ((const unsigned char *)IMAGE_FIRST_SECTION(old_header) - (const unsigned char *)data)) / sizeof(IMAGE_SECTION_HEADER)) {
+        SetLastError(ERROR_BAD_EXE_FORMAT);
+        return NULL;
+    }
     section = IMAGE_FIRST_SECTION(old_header);
     optionalSectionSize = old_header->OptionalHeader.SectionAlignment;
     for (i=0; i<old_header->FileHeader.NumberOfSections; i++, section++) {
@@ -731,6 +813,39 @@ HMEMORYMODULE MemoryLoadLibraryEx(const void *data, size_t size,
         goto error;
     }
 
+    // Restore original PE metadata overwritten by CopySections' scratch field.
+    {
+        PIMAGE_SECTION_HEADER source = IMAGE_FIRST_SECTION(old_header);
+        PIMAGE_SECTION_HEADER mapped = IMAGE_FIRST_SECTION(result->headers);
+        for (i = 0; i < old_header->FileHeader.NumberOfSections; ++i) {
+            mapped[i].Misc.VirtualSize = source[i].Misc.VirtualSize;
+        }
+    }
+#ifdef MODULE_REGISTRATION
+    if (registrationName != NULL) {
+        PIMAGE_DATA_DIRECTORY tlsDirectory = GET_HEADER_DICTIONARY(result, IMAGE_DIRECTORY_ENTRY_TLS);
+        if (!result->isDLL) {
+            SetLastError(ERROR_NOT_SUPPORTED);
+            goto error;
+        }
+        if (tlsDirectory->VirtualAddress != 0) {
+            if (tlsDirectory->VirtualAddress > result->headers->OptionalHeader.SizeOfImage ||
+                sizeof(IMAGE_TLS_DIRECTORY) > result->headers->OptionalHeader.SizeOfImage - tlsDirectory->VirtualAddress) {
+                SetLastError(ERROR_BAD_EXE_FORMAT);
+                goto error;
+            }
+            PIMAGE_TLS_DIRECTORY tls = (PIMAGE_TLS_DIRECTORY)(code + tlsDirectory->VirtualAddress);
+            if (tls->StartAddressOfRawData != tls->EndAddressOfRawData || tls->SizeOfZeroFill != 0) {
+                SetLastError(ERROR_NOT_SUPPORTED);
+                goto error;
+            }
+        }
+        if (!RegisterModule(result, registrationName)) goto error;
+    }
+#else
+    UNREFERENCED_PARAMETER(registrationName);
+#endif
+
     // TLS callbacks are executed BEFORE the main loading
     if (!ExecuteTLS(result)) {
         goto error;
@@ -747,6 +862,9 @@ HMEMORYMODULE MemoryLoadLibraryEx(const void *data, size_t size,
                 goto error;
             }
             result->initialized = TRUE;
+#ifdef MODULE_REGISTRATION
+            MemoryModuleInitialized(result->registration);
+#endif
         } else {
             result->exeEntry = (ExeEntryProc)(LPVOID)(code + result->headers->OptionalHeader.AddressOfEntryPoint);
         }
@@ -757,9 +875,13 @@ HMEMORYMODULE MemoryLoadLibraryEx(const void *data, size_t size,
     return (HMEMORYMODULE)result;
 
 error:
-    // cleanup
-    MemoryFreeLibrary(result);
-    return NULL;
+    {
+        DWORD loadError = GetLastError();
+        // cleanup
+        MemoryFreeLibrary(result);
+        SetLastError(loadError);
+        return NULL;
+    }
 }
 
 static int _compare(const void *a, const void *b)
@@ -866,6 +988,10 @@ void MemoryFreeLibrary(HMEMORYMODULE mod)
         DllEntryProc DllEntry = (DllEntryProc)(LPVOID)(module->codeBase + module->headers->OptionalHeader.AddressOfEntryPoint);
         (*DllEntry)((HINSTANCE)module->codeBase, DLL_PROCESS_DETACH, 0);
     }
+
+#ifdef MODULE_REGISTRATION
+    if (!UnregisterModule(module)) return;
+#endif
 
     free(module->nameExportsTable);
     if (module->modules != NULL) {

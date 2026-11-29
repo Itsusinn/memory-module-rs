@@ -1,19 +1,49 @@
-# Rust Bindings to Memory Module Library
+# memory-module-sys
 
-This repository contains low-level Rust bindings to the
-library at https://github.com/fancycode/MemoryModule that facilitates
-loading Windows PE files from memory on Windows. i.e. it allows you to
-import a DLL/EXE from a `&[u8]` without requiring the library to be
-backed by a file.
+Low-level Rust bindings and a C loader for loading Windows DLLs/EXEs from
+memory.
 
-The Rust library simply compiles the upstream library and declares
-`extern "C"` unsafe bindings to it. This being a `-sys` crate, that
-is all it will ever do: higher-level bindings would exist in a separate
-crate.
+## Fork status
 
-# License
+This fork extends indygreg's Rust bindings with optional native module
+registration and a generic fix that preserves PE section sizes. Callers
+supply their own DLL bytes and names. The previous Wintun-specific feature
+has been replaced by `module-registration`.
 
-This crate is licensed under the same terms as the `MemoryModule` library,
-which is `MPL 2.0`.
+The original loading APIs remain available. Registration is tested with a
+small C DLL and Wintun on Windows 10/11 x64. This is a downstream extension
+and is maintained separately from the upstream bindings.
 
-The `MemoryModule` library is maintained by Joachim Bauch.
+## Optional module registration
+
+On Windows 10/11 x64 MSVC, enable `module-registration` and call
+`MemoryLoadLibraryRegistered(data, size, name)`. The caller supplies DLL bytes
+and a UTF-16 basename containing 1..=200 ASCII letters, digits, underscores or
+hyphens. A unique address suffix and `.dll` are appended.
+
+The loader registers the image before TLS callbacks and process attach, so
+Windows module queries resolve addresses to this DLL. It unregisters after
+process detach. Release the handle with `MemoryFreeLibrary` after all calls,
+callbacks and native references have ended. Native handles obtained through
+module queries must not be used to unload the image's owning reference.
+
+The existing `MemoryLoadLibrary` and `MemoryLoadLibraryEx` retain their
+unregistered behavior. All paths preserve the input PE section sizes.
+Registration uses private Windows layouts and returns `ERROR_NOT_SUPPORTED`
+for unrecognized layouts or static TLS. Thread attach/detach notifications
+and static TLS allocation are unsupported. Other MemoryModule limitations,
+including dependency loading through the system loader, still apply.
+
+## Credits
+
+- Joachim Bauch's original PE memory loader. [MemoryModule](https://github.com/fancycode/MemoryModule)
+- Gregory Szorc's original Rust bindings. [rs-memory-module-sys](https://github.com/indygreg/rs-memory-module-sys)
+- bb107's module registration approach, used as the basis for
+  `src/module_registration.c` at commit `588b48ebc728bb24438d2db71cf2747454593bdb`.
+  [MemoryModulePP](https://github.com/bb107/MemoryModulePP)
+
+## License
+
+The bindings and MemoryModule loader use MPL-2.0. The module registration
+code includes MIT-licensed adaptations from MemoryModulePP.
+[MemoryModulePP license](vendor/LICENSE-MMPP)
