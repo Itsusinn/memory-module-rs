@@ -1,6 +1,6 @@
 #![cfg(all(windows, feature = "module-registration", not(miri)))]
 
-use memory_module_sys::{
+use memory_module::{
     HCUSTOMMODULE, MemoryDefaultAlloc, MemoryDefaultFree, MemoryDefaultFreeLibrary,
     MemoryDefaultGetProcAddress, MemoryDefaultLoadLibrary, MemoryFreeLibrary, MemoryGetProcAddress,
     MemoryLoadLibrary, MemoryLoadLibraryEx, MemoryLoadLibraryRegistered, MemoryLoadString,

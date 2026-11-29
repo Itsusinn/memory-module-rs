@@ -1,5 +1,5 @@
 [package]
-name = "memory-module-sys"
+name = "memory-module"
 version = "0.3.0"
 authors = ["Gregory Szorc <gregory.szorc@gmail.com>"]
 edition = "2024"

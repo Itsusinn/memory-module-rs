@@ -1,6 +1,6 @@
 # memory-module-rs
 
-The `memory-module-sys` crate provides low-level APIs for loading Windows
+The `memory-module` crate provides low-level APIs for loading Windows
 DLLs/EXEs from memory.
 
 PE mapping, imports, relocations, initialization, unloading and native module
