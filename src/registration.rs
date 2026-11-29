@@ -1,5 +1,5 @@
 // Adapted from MemoryModulePP, commit 588b48ebc728bb24438d2db71cf2747454593bdb.
-// See vendor/LICENSE-MMPP for the MIT license.
+// See LICENSE-MIT for the original MIT license.
 use std::{
     cell::{Cell, UnsafeCell},
     convert::TryInto,

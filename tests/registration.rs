@@ -2,9 +2,10 @@
 
 use memory_module::{
     HCUSTOMMODULE, MemoryDefaultAlloc, MemoryDefaultFree, MemoryDefaultFreeLibrary,
-    MemoryDefaultGetProcAddress, MemoryDefaultLoadLibrary, MemoryFreeLibrary, MemoryGetProcAddress,
-    MemoryLoadLibrary, MemoryLoadLibraryEx, MemoryLoadLibraryRegistered, MemoryLoadString,
-    MemoryLoadStringEx,
+    MemoryDefaultGetProcAddress, MemoryDefaultLoadLibrary, MemoryFindResource,
+    MemoryFindResourceEx, MemoryFreeLibrary, MemoryGetProcAddress, MemoryLoadLibrary,
+    MemoryLoadLibraryEx, MemoryLoadLibraryRegistered, MemoryLoadResource, MemoryLoadString,
+    MemoryLoadStringEx, MemorySizeofResource,
 };
 use winapi::shared::{
     minwindef::{FARPROC, LPVOID},
@@ -21,7 +22,7 @@ struct CallbackState {
     unloads: usize,
 }
 
-extern "C" fn custom_alloc(
+unsafe fn custom_alloc(
     address: LPVOID,
     size: usize,
     kind: u32,
@@ -41,7 +42,7 @@ extern "C" fn custom_alloc(
     }
 }
 
-extern "C" fn custom_free(address: LPVOID, size: usize, kind: u32, data: *mut c_void) -> i32 {
+unsafe fn custom_free(address: LPVOID, size: usize, kind: u32, data: *mut c_void) -> i32 {
     unsafe {
         let state = &mut *data.cast::<CallbackState>();
         if kind == 0x8000 {
@@ -51,7 +52,7 @@ extern "C" fn custom_free(address: LPVOID, size: usize, kind: u32, data: *mut c_
     }
 }
 
-extern "C" fn custom_load(name: LPCSTR, data: *mut c_void) -> HCUSTOMMODULE {
+unsafe fn custom_load(name: LPCSTR, data: *mut c_void) -> HCUSTOMMODULE {
     unsafe {
         let handle = MemoryDefaultLoadLibrary(name, data);
         if !handle.is_null() {
@@ -61,7 +62,7 @@ extern "C" fn custom_load(name: LPCSTR, data: *mut c_void) -> HCUSTOMMODULE {
     }
 }
 
-extern "C" fn custom_resolve(module: HCUSTOMMODULE, name: LPCSTR, data: *mut c_void) -> FARPROC {
+unsafe fn custom_resolve(module: HCUSTOMMODULE, name: LPCSTR, data: *mut c_void) -> FARPROC {
     unsafe {
         if (*data.cast::<CallbackState>()).fail_resolve {
             return std::ptr::null_mut();
@@ -70,7 +71,7 @@ extern "C" fn custom_resolve(module: HCUSTOMMODULE, name: LPCSTR, data: *mut c_v
     }
 }
 
-extern "C" fn custom_unload(module: HCUSTOMMODULE, data: *mut c_void) {
+unsafe fn custom_unload(module: HCUSTOMMODULE, data: *mut c_void) {
     unsafe {
         (*data.cast::<CallbackState>()).unloads += 1;
         MemoryDefaultFreeLibrary(module, data);
@@ -83,7 +84,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, UpdateResourceW,
 };
 
-fn add_string_resource(fixture: &Path) {
+fn add_resources(fixture: &Path) {
     let filename: Vec<u16> = fixture.as_os_str().encode_wide().chain([0]).collect();
     let string_table: Vec<u16> = [0, 3]
         .iter()
@@ -102,14 +103,28 @@ fn add_string_resource(fixture: &Path) {
             string_table.as_ptr().cast(),
             (string_table.len() * 2) as u32,
         );
-        let update_error = std::io::Error::last_os_error();
+        assert_ne!(added, 0, "{}", std::io::Error::last_os_error());
+        for (lang, data) in [(0x0409, b"hello"), (0x040c, b"salut")] {
+            assert_ne!(
+                UpdateResourceW(
+                    update,
+                    windows_sys::w!("Payload"),
+                    windows_sys::w!("Greeting"),
+                    lang,
+                    data.as_ptr().cast(),
+                    data.len() as u32
+                ),
+                0,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+        }
         assert_ne!(
-            EndUpdateResourceW(update, i32::from(added == 0)),
+            EndUpdateResourceW(update, 0),
             0,
             "{}",
             std::io::Error::last_os_error()
         );
-        assert_ne!(added, 0, "{update_error}");
     }
 }
 
@@ -125,32 +140,42 @@ unsafe fn owner(address: *const c_void) -> *mut c_void {
     module
 }
 
+fn build_fixture(path: &Path, variant: Option<&str>) {
+    let mut rustc =
+        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    rustc.args([
+        "--edition=2024",
+        "--crate-type=cdylib",
+        "--target=x86_64-pc-windows-msvc",
+        "-Cpanic=abort",
+        "-Copt-level=2",
+    ]);
+    if variant != Some("static_tls") {
+        rustc.arg("-Clink-arg=/ENTRY:DllMain");
+    }
+    if let Some(flag) = variant {
+        rustc.args(["--cfg", flag]);
+    }
+    let result = rustc
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dll.rs"))
+        .arg("-o")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 #[test]
 fn ordinary_dll_registration_and_legacy_loading() {
     let directory = std::env::temp_dir().join(format!("memory-module-test-{}", std::process::id()));
     fs::create_dir_all(&directory).unwrap();
     let fixture = directory.join("fixture.dll");
-    let compiler = cc::Build::new()
-        .target("x86_64-pc-windows-msvc")
-        .host("x86_64-pc-windows-msvc")
-        .opt_level(0)
-        .cargo_metadata(false)
-        .get_compiler();
-    let result = compiler
-        .to_command()
-        .current_dir(&directory)
-        .arg("/LD")
-        .arg("/GS-")
-        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture.c"))
-        .arg("/link")
-        .arg("/NODEFAULTLIB")
-        .arg("/ENTRY:DllMain")
-        .arg("kernel32.lib")
-        .arg(format!("/OUT:{}", fixture.display()))
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{:?}", result);
-    add_string_resource(&fixture);
+    build_fixture(&fixture, None);
+    add_resources(&fixture);
     let bytes = fs::read(&fixture).unwrap();
     for mut state in [
         CallbackState {
@@ -235,6 +260,32 @@ fn ordinary_dll_registration_and_legacy_loading() {
         MemoryFreeLibrary(second);
         let legacy = MemoryLoadLibrary(bytes.as_ptr().cast(), bytes.len());
         assert!(!legacy.is_null());
+        let id = MemoryFindResource(
+            legacy,
+            std::ptr::without_provenance(1),
+            std::ptr::without_provenance(6),
+        );
+        assert!(!id.is_null());
+        assert_eq!(
+            MemoryFindResource(legacy, c"#1".as_ptr(), c"#6".as_ptr()),
+            id
+        );
+        for (language, expected) in [(0x0409, b"hello"), (0x040c, b"salut"), (0xffff, b"hello")] {
+            let found =
+                MemoryFindResourceEx(legacy, c"gReEtInG".as_ptr(), c"payload".as_ptr(), language);
+            assert!(!found.is_null());
+            assert_eq!(MemorySizeofResource(legacy, found), 5);
+            assert_eq!(
+                std::slice::from_raw_parts(MemoryLoadResource(legacy, found).cast::<u8>(), 5),
+                expected
+            );
+        }
+        for (name, typ, error) in [(c"Greet", c"Payload", 1814), (c"Greeting", c"Pay", 1813)] {
+            assert!(MemoryFindResource(legacy, name.as_ptr(), typ.as_ptr()).is_null());
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(error));
+        }
+        assert_eq!(MemorySizeofResource(legacy, std::ptr::null()), 0);
+        assert!(MemoryLoadResource(legacy, std::ptr::null()).is_null());
         let mut buffer = [b'!' as i8; 4];
         assert_eq!(
             MemoryLoadStringEx(legacy, 1, buffer.as_mut_ptr(), 4, 0x0409),
@@ -262,19 +313,8 @@ fn ordinary_dll_registration_and_legacy_loading() {
                 .is_null()
         );
     }
-    for (define, expected_error) in [("FAIL_ATTACH", 1114), ("STATIC_TLS", 50)] {
-        let mut command = compiler.to_command();
-        command
-            .current_dir(&directory)
-            .arg("/LD")
-            .arg("/GS-")
-            .arg(format!("/D{define}"))
-            .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture.c"))
-            .arg("/link")
-            .arg("kernel32.lib")
-            .arg(format!("/OUT:{}", fixture.display()));
-        let result = command.output().unwrap();
-        assert!(result.status.success(), "{:?}", result);
+    for (define, expected_error) in [("fail_attach", 1114), ("static_tls", 50)] {
+        build_fixture(&fixture, Some(define));
         let bytes = fs::read(&fixture).unwrap();
         // Repeated failures exercise removal of any partial registration.
         for _ in 0..3 {

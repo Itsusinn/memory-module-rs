@@ -29,11 +29,9 @@ use windows_sys::Win32::{
 type LoadResult<T> = Result<T, u32>;
 type Entry = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
 
-// The first two fields are the read-only ABI used by the C resource reader.
-#[repr(C)]
 pub(crate) struct Module {
-    pub headers: *mut IMAGE_NT_HEADERS,
-    pub base: *mut u8,
+    headers: *mut IMAGE_NT_HEADERS,
+    base: *mut u8,
     size: usize,
     initialized: bool,
     relocated: bool,
@@ -48,7 +46,7 @@ pub(crate) struct Module {
 }
 
 impl Module {
-    unsafe fn address<T>(&self, rva: usize, count: usize) -> LoadResult<*mut T> {
+    pub(crate) unsafe fn address<T>(&self, rva: usize, count: usize) -> LoadResult<*mut T> {
         unsafe {
             let length = size_of::<T>()
                 .checked_mul(count)
@@ -60,7 +58,7 @@ impl Module {
         }
     }
 
-    unsafe fn directory(&self, index: usize) -> (usize, usize) {
+    pub(crate) unsafe fn directory(&self, index: usize) -> (usize, usize) {
         unsafe {
             let directory = &(*self.headers).OptionalHeader.DataDirectory[index];
             (directory.VirtualAddress as usize, directory.Size as usize)
@@ -337,11 +335,11 @@ struct Callbacks {
 impl Default for Callbacks {
     fn default() -> Self {
         Self {
-            alloc: default_alloc,
-            free: default_free,
-            load_library: default_load,
-            resolve: default_resolve,
-            unload: default_unload,
+            alloc: MemoryDefaultAlloc,
+            free: MemoryDefaultFree,
+            load_library: MemoryDefaultLoadLibrary,
+            resolve: MemoryDefaultGetProcAddress,
+            unload: MemoryDefaultFreeLibrary,
             userdata: null_mut(),
         }
     }
@@ -506,19 +504,20 @@ fn report(result: LoadResult<HMEMORYMODULE>) -> HMEMORYMODULE {
 /// # Safety
 /// Data must reference size readable bytes of compatible code. Keep the returned
 /// handle alive until all calls finish, then release it with MemoryFreeLibrary.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryLoadLibrary(data: *const c_void, size: usize) -> HMEMORYMODULE {
+pub unsafe fn MemoryLoadLibrary(data: *const c_void, size: usize) -> HMEMORYMODULE {
     unsafe { report(load(data, size, Callbacks::default(), None)) }
 }
 
-/// Load a trusted PE using caller-provided allocators and dependency callbacks.
 /// Load a PE image with custom allocation and dependency callbacks.
 ///
 /// # Safety
 /// The input requirements match MemoryLoadLibrary. Callbacks and userdata must
 /// remain valid until unload. Allocations must satisfy VirtualAlloc semantics.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryLoadLibraryEx(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the Rust call signature"
+)]
+pub unsafe fn MemoryLoadLibraryEx(
     data: *const c_void,
     size: usize,
     alloc: custom_alloc_fn,
@@ -554,8 +553,7 @@ pub unsafe extern "C" fn MemoryLoadLibraryEx(
 /// # Safety
 /// Data must satisfy MemoryLoadLibrary requirements. Name must be a readable
 /// NUL-terminated UTF-16 string. All native references must end before unload.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryLoadLibraryRegistered(
+pub unsafe fn MemoryLoadLibraryRegistered(
     data: *const c_void,
     size: usize,
     name: *const u16,
@@ -592,8 +590,7 @@ pub unsafe extern "C" fn MemoryLoadLibraryRegistered(
 /// # Safety
 /// Handle must be a live module. A name above 65535 must point to a readable C
 /// string. The returned pointer is valid only while the module is live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryGetProcAddress(handle: HMEMORYMODULE, name: LPCSTR) -> FARPROC {
+pub unsafe fn MemoryGetProcAddress(handle: HMEMORYMODULE, name: LPCSTR) -> FARPROC {
     unsafe {
         let result = (|| -> LoadResult<*mut c_void> {
             let module = &*handle.cast::<Module>();
@@ -655,8 +652,7 @@ pub unsafe extern "C" fn MemoryGetProcAddress(handle: HMEMORYMODULE, name: LPCST
 /// # Safety
 /// Handle must be null or an owned live handle, with all calls, callbacks and
 /// native references completed. Successful release invalidates the handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryFreeLibrary(handle: HMEMORYMODULE) {
+pub unsafe fn MemoryFreeLibrary(handle: HMEMORYMODULE) {
     unsafe {
         if handle.is_null() {
             return;
@@ -691,8 +687,7 @@ pub unsafe extern "C" fn MemoryFreeLibrary(handle: HMEMORYMODULE) {
 /// # Safety
 /// Handle must be a live module containing trusted executable code. The entry
 /// point executes in the current process and may terminate the process.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryCallEntryPoint(handle: HMEMORYMODULE) -> i32 {
+pub unsafe fn MemoryCallEntryPoint(handle: HMEMORYMODULE) -> i32 {
     unsafe {
         if handle.is_null() {
             return -1;
@@ -718,8 +713,7 @@ pub unsafe extern "C" fn MemoryCallEntryPoint(handle: HMEMORYMODULE) -> i32 {
 ///
 /// # Safety
 /// Address, size and flags must satisfy the VirtualAlloc contract.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryDefaultAlloc(
+pub unsafe fn MemoryDefaultAlloc(
     address: LPVOID,
     size: usize,
     kind: u32,
@@ -732,29 +726,21 @@ pub unsafe extern "C" fn MemoryDefaultAlloc(
 ///
 /// # Safety
 /// Address, size and flags must satisfy the VirtualFree contract.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryDefaultFree(
-    address: LPVOID,
-    size: usize,
-    kind: u32,
-    _: *mut c_void,
-) -> i32 {
+pub unsafe fn MemoryDefaultFree(address: LPVOID, size: usize, kind: u32, _: *mut c_void) -> i32 {
     unsafe { VirtualFree(address.cast(), size, kind) }
 }
 /// Default system dependency loader.
 ///
 /// # Safety
 /// Name must point to a readable NUL-terminated dependency name.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryDefaultLoadLibrary(name: LPCSTR, _: *mut c_void) -> HCUSTOMMODULE {
+pub unsafe fn MemoryDefaultLoadLibrary(name: LPCSTR, _: *mut c_void) -> HCUSTOMMODULE {
     unsafe { LoadLibraryA(name.cast()).cast() }
 }
 /// Default system symbol resolver.
 ///
 /// # Safety
 /// Module must be live and name must be a valid symbol name or ordinal.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryDefaultGetProcAddress(
+pub unsafe fn MemoryDefaultGetProcAddress(
     module: HCUSTOMMODULE,
     name: LPCSTR,
     _: *mut c_void,
@@ -765,39 +751,10 @@ pub unsafe extern "C" fn MemoryDefaultGetProcAddress(
 ///
 /// # Safety
 /// Module must be an owned reference returned by the system loader.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryDefaultFreeLibrary(module: HCUSTOMMODULE, _: *mut c_void) {
+pub unsafe fn MemoryDefaultFreeLibrary(module: HCUSTOMMODULE, _: *mut c_void) {
     unsafe {
         FreeLibrary(module.cast_mut().cast());
     }
-}
-
-// These private adapters satisfy the legacy safe callback function-pointer types.
-// The loader invokes them under the corresponding public unsafe API contract.
-extern "C" fn default_alloc(
-    address: LPVOID,
-    size: usize,
-    kind: u32,
-    protect: u32,
-    userdata: *mut c_void,
-) -> LPVOID {
-    unsafe { MemoryDefaultAlloc(address, size, kind, protect, userdata) }
-}
-extern "C" fn default_free(address: LPVOID, size: usize, kind: u32, userdata: *mut c_void) -> i32 {
-    unsafe { MemoryDefaultFree(address, size, kind, userdata) }
-}
-extern "C" fn default_load(name: LPCSTR, userdata: *mut c_void) -> HCUSTOMMODULE {
-    unsafe { MemoryDefaultLoadLibrary(name, userdata) }
-}
-extern "C" fn default_resolve(
-    module: HCUSTOMMODULE,
-    name: LPCSTR,
-    userdata: *mut c_void,
-) -> FARPROC {
-    unsafe { MemoryDefaultGetProcAddress(module, name, userdata) }
-}
-extern "C" fn default_unload(module: HCUSTOMMODULE, userdata: *mut c_void) {
-    unsafe { MemoryDefaultFreeLibrary(module, userdata) }
 }
 
 #[cfg(test)]
@@ -816,10 +773,10 @@ mod tests {
             size: std::mem::size_of_val(memory),
             initialized: false,
             relocated: false,
-            free: default_free,
-            load: default_load,
-            resolve: default_resolve,
-            unload: default_unload,
+            free: MemoryDefaultFree,
+            load: MemoryDefaultLoadLibrary,
+            resolve: MemoryDefaultGetProcAddress,
+            unload: MemoryDefaultFreeLibrary,
             userdata: null_mut(),
             dependencies: Vec::new(),
             #[cfg(feature = "module-registration")]

@@ -3,13 +3,8 @@
 The `memory-module` crate provides low-level APIs for loading Windows
 DLLs/EXEs from memory.
 
-PE mapping, imports, relocations, initialization, unloading and native module
-registration are implemented in Rust with the existing C ABI. Private-layout
-discovery uses checked process-memory reads. The resource directory reader
-remains in C.
-
-The string resource APIs, `MemoryLoadString` and `MemoryLoadStringEx`, use
-Rust to decode length-prefixed entries within the resource block.
+The crate implements PE loading, resource lookup and native module registration
+through a Rust API. Custom callbacks use the Rust calling convention.
 
 ## Validation
 
@@ -25,8 +20,8 @@ registration and a generic fix that preserves PE section sizes. Callers
 supply their own DLL bytes and names. The previous Wintun-specific feature
 has been replaced by `module-registration`.
 
-The original loading APIs remain available. Registration is tested with a
-small C DLL and Wintun on Windows 10/11 x64. This is a downstream extension
+Registration is tested with a small Rust DLL and Wintun on Windows 10/11 x64.
+This is a downstream extension
 and is maintained separately from the upstream bindings.
 
 ## Optional module registration
@@ -59,6 +54,7 @@ including dependency loading through the system loader, still apply.
 
 ## License
 
-The bindings and MemoryModule loader use MPL-2.0. The module registration
-code includes MIT-licensed adaptations from MemoryModulePP.
-[MemoryModulePP license](vendor/LICENSE-MMPP)
+The project uses MPL-2.0. [License](LICENSE)
+
+The module registration code includes MIT-licensed adaptations from
+MemoryModulePP. [Third-party MIT license](LICENSE-MIT)

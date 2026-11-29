@@ -3,6 +3,8 @@
 // file, you can obtain one at https://mozilla.org/MPL/2.0/.
 // Based on the string resource API in Joachim Bauch's MemoryModule.
 
+#![allow(non_snake_case)]
+
 use crate::{HMEMORYMODULE, MemoryFindResourceEx, MemoryLoadResource, MemorySizeofResource};
 use std::slice;
 use winapi::ctypes::{c_char, c_int};
@@ -19,8 +21,7 @@ const STRINGS_PER_BLOCK: UINT = 16;
 /// # Safety
 /// The module must be live and contain valid resource metadata. If the
 /// capacity is positive, the buffer must be writable for that many bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryLoadString(
+pub unsafe fn MemoryLoadString(
     module: HMEMORYMODULE,
     id: UINT,
     buffer: LPTSTR,
@@ -37,8 +38,7 @@ pub unsafe extern "C" fn MemoryLoadString(
 /// # Safety
 /// The module must be live and contain valid resource metadata. If the
 /// capacity is positive, the buffer must be writable for that many bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn MemoryLoadStringEx(
+pub unsafe fn MemoryLoadStringEx(
     module: HMEMORYMODULE,
     id: UINT,
     buffer: LPTSTR,
