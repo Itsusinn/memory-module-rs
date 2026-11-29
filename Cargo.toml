@@ -2,12 +2,12 @@
 name = "memory-module-sys"
 version = "0.3.0"
 authors = ["Gregory Szorc <gregory.szorc@gmail.com>"]
-edition = "2018"
-description = "Bindings to the MemoryModule library for loading libraries from memory on Windows"
+edition = "2024"
+description = "Rust PE memory loader with optional Windows module registration"
 readme = "README.md"
 license = "MPL-2.0"
-homepage = "https://github.com/Itsusinn/memory-module-sys"
-repository = "https://github.com/Itsusinn/memory-module-sys.git"
+homepage = "https://github.com/Itsusinn/memory-module-rs"
+repository = "https://github.com/Itsusinn/memory-module-rs.git"
 keywords = ["windows"]
 build = "build.rs"
 
@@ -15,17 +15,18 @@ build = "build.rs"
 module-registration = []
 
 [dependencies]
-libc = "0.2"
+libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-winapi = {version = "0.3", features = ["minwindef"] }
+winapi = { version = "0.3.9", features = ["errhandlingapi", "minwindef", "winerror"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Diagnostics_Debug", "Win32_System_Threading", "Win32_System_Kernel", "Win32_Storage_FileSystem"] }
 
 [build-dependencies]
-cc = "1.0"
+cc = "1.12.0"
 
 [dev-dependencies]
-cc = "1.0"
-windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader", "Win32_Foundation"] }
+cc = "1.12.0"
+windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader", "Win32_Foundation"] }
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"

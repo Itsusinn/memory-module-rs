@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchains
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target i686-pc-windows-msvc
+          rustup toolchain install nightly --profile minimal --component rustfmt
+      - name: Check formatting
+        run: cargo +nightly fmt --all --check
+      - name: Check Clippy
+        run: cargo +stable clippy --all-targets --all-features -- -D warnings
+      - name: Test native Windows APIs and DLL loading
+        run: cargo +stable test --all-features
+      - name: Test without module registration
+        run: cargo +stable test --no-default-features
+      - name: Test 32-bit Rust code
+        run: cargo +stable test --target i686-pc-windows-msvc --no-default-features --lib
+
+  miri:
+    runs-on: windows-latest
+    env:
+      MIRIFLAGS: -Zmiri-strict-provenance
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Miri
+        run: rustup toolchain install nightly --profile minimal --component miri --component rust-src
+      - name: Check 64-bit Rust memory operations
+        run: cargo +nightly miri test --lib --all-features --target x86_64-pc-windows-msvc
+      - name: Check 32-bit Rust memory operations
+        run: cargo +nightly miri test --lib --no-default-features --target i686-pc-windows-msvc

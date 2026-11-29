@@ -1,7 +1,22 @@
-# memory-module-sys
+# memory-module-rs
 
-Low-level Rust bindings and a C loader for loading Windows DLLs/EXEs from
-memory.
+The `memory-module-sys` crate provides low-level APIs for loading Windows
+DLLs/EXEs from memory.
+
+PE mapping, imports, relocations, initialization, unloading and native module
+registration are implemented in Rust with the existing C ABI. Private-layout
+discovery uses checked process-memory reads. The resource directory reader
+remains in C.
+
+The string resource APIs, `MemoryLoadString` and `MemoryLoadStringEx`, use
+Rust to decode length-prefixed entries within the resource block.
+
+## Validation
+
+The crate uses Rust edition 2024. CI runs native Windows DLL tests and Miri
+with `-Zmiri-strict-provenance` for 64-bit and 32-bit targets. Miri checks
+PE reads, image bounds, relocations, resource parsing and intrusive lists.
+Windows DLL execution, private loader APIs and CRT conversion use native tests.
 
 ## Fork status
 
@@ -39,7 +54,7 @@ including dependency loading through the system loader, still apply.
 - Joachim Bauch's original PE memory loader. [MemoryModule](https://github.com/fancycode/MemoryModule)
 - Gregory Szorc's original Rust bindings. [rs-memory-module-sys](https://github.com/indygreg/rs-memory-module-sys)
 - bb107's module registration approach, used as the basis for
-  `src/module_registration.c` at commit `588b48ebc728bb24438d2db71cf2747454593bdb`.
+  `src/registration.rs` at commit `588b48ebc728bb24438d2db71cf2747454593bdb`.
   [MemoryModulePP](https://github.com/bb107/MemoryModulePP)
 
 ## License

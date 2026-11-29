@@ -1,13 +1,117 @@
-#![cfg(all(windows, feature = "module-registration"))]
+#![cfg(all(windows, feature = "module-registration", not(miri)))]
 
 use memory_module_sys::{
-    MemoryFreeLibrary, MemoryGetProcAddress, MemoryLoadLibrary, MemoryLoadLibraryRegistered,
+    HCUSTOMMODULE, MemoryDefaultAlloc, MemoryDefaultFree, MemoryDefaultFreeLibrary,
+    MemoryDefaultGetProcAddress, MemoryDefaultLoadLibrary, MemoryFreeLibrary, MemoryGetProcAddress,
+    MemoryLoadLibrary, MemoryLoadLibraryEx, MemoryLoadLibraryRegistered, MemoryLoadString,
+    MemoryLoadStringEx,
 };
-use std::{ffi::c_void, fs};
+use winapi::shared::{
+    minwindef::{FARPROC, LPVOID},
+    ntdef::LPCSTR,
+};
+
+#[derive(Default)]
+struct CallbackState {
+    fail_commit: bool,
+    fail_resolve: bool,
+    allocations: usize,
+    releases: usize,
+    loads: usize,
+    unloads: usize,
+}
+
+extern "C" fn custom_alloc(
+    address: LPVOID,
+    size: usize,
+    kind: u32,
+    protection: u32,
+    data: *mut c_void,
+) -> LPVOID {
+    unsafe {
+        let state = &mut *data.cast::<CallbackState>();
+        if state.fail_commit && kind == 0x1000 {
+            return std::ptr::null_mut();
+        }
+        let pointer = MemoryDefaultAlloc(address, size, kind, protection, data);
+        if !pointer.is_null() && kind & 0x2000 != 0 {
+            state.allocations += 1;
+        }
+        pointer
+    }
+}
+
+extern "C" fn custom_free(address: LPVOID, size: usize, kind: u32, data: *mut c_void) -> i32 {
+    unsafe {
+        let state = &mut *data.cast::<CallbackState>();
+        if kind == 0x8000 {
+            state.releases += 1;
+        }
+        MemoryDefaultFree(address, size, kind, data)
+    }
+}
+
+extern "C" fn custom_load(name: LPCSTR, data: *mut c_void) -> HCUSTOMMODULE {
+    unsafe {
+        let handle = MemoryDefaultLoadLibrary(name, data);
+        if !handle.is_null() {
+            (*data.cast::<CallbackState>()).loads += 1;
+        }
+        handle
+    }
+}
+
+extern "C" fn custom_resolve(module: HCUSTOMMODULE, name: LPCSTR, data: *mut c_void) -> FARPROC {
+    unsafe {
+        if (*data.cast::<CallbackState>()).fail_resolve {
+            return std::ptr::null_mut();
+        }
+        MemoryDefaultGetProcAddress(module, name, data)
+    }
+}
+
+extern "C" fn custom_unload(module: HCUSTOMMODULE, data: *mut c_void) {
+    unsafe {
+        (*data.cast::<CallbackState>()).unloads += 1;
+        MemoryDefaultFreeLibrary(module, data);
+    }
+}
+use std::{ffi::c_void, fs, os::windows::ffi::OsStrExt, path::Path};
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    BeginUpdateResourceW, EndUpdateResourceW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
+    GetModuleHandleW, GetProcAddress, UpdateResourceW,
 };
+
+fn add_string_resource(fixture: &Path) {
+    let filename: Vec<u16> = fixture.as_os_str().encode_wide().chain([0]).collect();
+    let string_table: Vec<u16> = [0, 3]
+        .iter()
+        .copied()
+        .chain("abc".encode_utf16())
+        .chain([0; 14])
+        .collect();
+    unsafe {
+        let update = BeginUpdateResourceW(filename.as_ptr(), 0);
+        assert!(!update.is_null(), "{}", std::io::Error::last_os_error());
+        let added = UpdateResourceW(
+            update,
+            std::ptr::without_provenance(6),
+            std::ptr::without_provenance(1),
+            0x0409,
+            string_table.as_ptr().cast(),
+            (string_table.len() * 2) as u32,
+        );
+        let update_error = std::io::Error::last_os_error();
+        assert_ne!(
+            EndUpdateResourceW(update, i32::from(added == 0)),
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        assert_ne!(added, 0, "{update_error}");
+    }
+}
 
 unsafe fn owner(address: *const c_void) -> *mut c_void {
     let mut module = std::ptr::null_mut();
@@ -46,7 +150,38 @@ fn ordinary_dll_registration_and_legacy_loading() {
         .output()
         .unwrap();
     assert!(result.status.success(), "{:?}", result);
+    add_string_resource(&fixture);
     let bytes = fs::read(&fixture).unwrap();
+    for mut state in [
+        CallbackState {
+            fail_commit: true,
+            ..Default::default()
+        },
+        CallbackState {
+            fail_resolve: true,
+            ..Default::default()
+        },
+    ] {
+        let handle = unsafe {
+            MemoryLoadLibraryEx(
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                custom_alloc,
+                custom_free,
+                custom_load,
+                custom_resolve,
+                custom_unload,
+                std::ptr::from_mut(&mut state).cast(),
+            )
+        };
+        assert!(handle.is_null());
+        assert_eq!(state.allocations, 1);
+        assert_eq!(state.releases, 1);
+        assert_eq!(state.loads, state.unloads);
+        if state.fail_resolve {
+            assert_eq!(state.loads, 1);
+        }
+    }
     unsafe {
         let first = MemoryLoadLibraryRegistered(
             bytes.as_ptr().cast(),
@@ -60,26 +195,34 @@ fn ordinary_dll_registration_and_legacy_loading() {
             windows_sys::w!("another"),
         );
         assert!(!second.is_null(), "{}", std::io::Error::last_os_error());
-        let add = MemoryGetProcAddress(first, b"FixtureAdd\0".as_ptr().cast());
+        let add = MemoryGetProcAddress(first, c"FixtureAdd".as_ptr().cast());
         let base = owner(add.cast());
         assert!(!base.is_null());
         assert_eq!(
-            GetProcAddress(base, b"FixtureAdd\0".as_ptr().cast()).unwrap() as *const (),
+            GetProcAddress(base, c"FixtureAdd".as_ptr().cast()).unwrap() as *const (),
             add as *const ()
         );
+        let ordinal = std::ptr::without_provenance(1);
+        assert_eq!(
+            MemoryGetProcAddress(first, ordinal) as *const (),
+            GetProcAddress(base, ordinal.cast()).unwrap() as *const (),
+        );
+        assert!(MemoryGetProcAddress(first, c"MissingExport".as_ptr().cast()).is_null());
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(127));
         let call: unsafe extern "C" fn(i32, i32) -> i32 = std::mem::transmute(add);
         assert_eq!(call(17, 25), 42);
-        let query: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(
-            MemoryGetProcAddress(first, b"FixtureOwner\0".as_ptr().cast()),
-        );
+        let query: unsafe extern "C" fn() -> *mut c_void =
+            std::mem::transmute(MemoryGetProcAddress(first, c"FixtureOwner".as_ptr().cast()));
         assert_eq!(query(), base);
         let ntdll = GetModuleHandleW(windows_sys::w!("ntdll.dll"));
         let lookup: unsafe extern "system" fn(*const c_void, *mut *mut c_void) -> *mut c_void =
-            std::mem::transmute(GetProcAddress(ntdll, b"RtlPcToFileHeader\0".as_ptr()).unwrap());
+            std::mem::transmute(
+                GetProcAddress(ntdll, c"RtlPcToFileHeader".as_ptr().cast()).unwrap(),
+            );
         let mut native_base = std::ptr::null_mut();
         assert_eq!(lookup(add.cast(), &mut native_base), base);
         assert_eq!(native_base, base);
-        let other = MemoryGetProcAddress(second, b"FixtureAdd\0".as_ptr().cast());
+        let other = MemoryGetProcAddress(second, c"FixtureAdd".as_ptr().cast());
         assert_ne!(owner(other.cast()), base);
         let mut name = [0u16; 512];
         assert!(GetModuleFileNameW(base, name.as_mut_ptr(), name.len() as u32) > 0);
@@ -92,7 +235,16 @@ fn ordinary_dll_registration_and_legacy_loading() {
         MemoryFreeLibrary(second);
         let legacy = MemoryLoadLibrary(bytes.as_ptr().cast(), bytes.len());
         assert!(!legacy.is_null());
-        let add = MemoryGetProcAddress(legacy, b"FixtureAdd\0".as_ptr().cast());
+        let mut buffer = [b'!' as i8; 4];
+        assert_eq!(
+            MemoryLoadStringEx(legacy, 1, buffer.as_mut_ptr(), 4, 0x0409),
+            3
+        );
+        assert_eq!(buffer.map(|byte| byte as u8), *b"abc\0");
+        assert_eq!(MemoryLoadString(legacy, 1, buffer.as_mut_ptr(), 2), 2);
+        assert_eq!(MemoryLoadString(legacy, 0, buffer.as_mut_ptr(), 4), 0);
+        assert_eq!(buffer[0], 0);
+        let add = MemoryGetProcAddress(legacy, c"FixtureAdd".as_ptr().cast());
         assert!(owner(add.cast()).is_null());
         MemoryFreeLibrary(legacy);
         for name in [
