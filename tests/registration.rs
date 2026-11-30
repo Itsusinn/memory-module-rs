@@ -1,11 +1,11 @@
 #![cfg(all(windows, feature = "module-registration", not(miri)))]
 
 use memory_module::{
-    HCUSTOMMODULE, MemoryDefaultAlloc, MemoryDefaultFree, MemoryDefaultFreeLibrary,
+    HCUSTOMMODULE, Library, MemoryDefaultAlloc, MemoryDefaultFree, MemoryDefaultFreeLibrary,
     MemoryDefaultGetProcAddress, MemoryDefaultLoadLibrary, MemoryFindResource,
     MemoryFindResourceEx, MemoryFreeLibrary, MemoryGetProcAddress, MemoryLoadLibrary,
     MemoryLoadLibraryEx, MemoryLoadLibraryRegistered, MemoryLoadResource, MemoryLoadString,
-    MemoryLoadStringEx, MemorySizeofResource,
+    MemoryLoadStringEx, MemorySizeofResource, ResourceKey,
 };
 
 #[derive(Default)]
@@ -95,7 +95,10 @@ fn add_resources(fixture: &Path) {
         .iter()
         .copied()
         .chain("abc".encode_utf16())
-        .chain([0; 14])
+        .chain([2])
+        .chain("你好".encode_utf16())
+        .chain([1, 0xd800])
+        .chain([0; 12])
         .collect();
     unsafe {
         let update = BeginUpdateResourceW(filename.as_ptr(), 0);
@@ -124,6 +127,19 @@ fn add_resources(fixture: &Path) {
                 std::io::Error::last_os_error()
             );
         }
+        assert_ne!(
+            UpdateResourceW(
+                update,
+                windows_sys::w!("Payload"),
+                windows_sys::w!("问候"),
+                0x0409,
+                b"unicode".as_ptr().cast(),
+                7,
+            ),
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
         assert_ne!(
             EndUpdateResourceW(update, 0),
             0,
@@ -184,6 +200,69 @@ fn build_fixture(path: &Path, variant: Option<&str>) {
     );
 }
 
+fn rust_api_owns_modules_and_copies_resources(bytes: &[u8]) {
+    for name in [
+        "",
+        "invalid.dll",
+        "name\0suffix",
+        "非ascii",
+        &"a".repeat(201),
+    ] {
+        let error = unsafe { Library::load_registered(bytes, name) }.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(123));
+    }
+    let library = unsafe { Library::load_registered(bytes, "rust_api") }.unwrap();
+    let add =
+        unsafe { library.get::<unsafe extern "C" fn(i32, i32) -> i32>(c"FixtureAdd") }.unwrap();
+    assert_eq!(unsafe { add(17, 25) }, 42);
+    let address = *add as *const () as *const c_void;
+    let base = unsafe { owner(address) };
+    assert!(!base.is_null());
+    let ordinal = unsafe { library.get_ordinal::<*mut c_void>(1) }.unwrap();
+    assert_eq!(
+        *ordinal as *const (),
+        unsafe { GetProcAddress(base, std::ptr::without_provenance(1)) }.unwrap() as *const (),
+    );
+    let missing = unsafe { library.get::<*mut c_void>(c"MissingExport") }.unwrap_err();
+    assert_eq!(missing.raw_os_error(), Some(127));
+    let resource = library
+        .resource(
+            ResourceKey::Name("gReEtInG"),
+            ResourceKey::Name("payload"),
+            0x040c,
+        )
+        .unwrap();
+    assert_eq!(resource, b"salut");
+    assert_eq!(
+        library
+            .resource(ResourceKey::Name("问候"), ResourceKey::Name("Payload"), 0)
+            .unwrap(),
+        b"unicode"
+    );
+    assert_eq!(library.string(1, 0x0409).unwrap(), "abc");
+    let text = library.string(2, 0x0409).unwrap();
+    assert_eq!(text, "你好");
+    assert_eq!(
+        library.string(3, 0x0409).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        library.string(u32::MAX, 0).unwrap_err().raw_os_error(),
+        Some(1814)
+    );
+    assert!(
+        library
+            .resource(ResourceKey::Name("Missing"), ResourceKey::Id(6), 0)
+            .is_err()
+    );
+    drop(library);
+    assert!(unsafe { owner(address) }.is_null());
+    assert_eq!(resource, b"salut");
+    assert_eq!(text, "你好");
+    let legacy = unsafe { Library::load(bytes) }.unwrap();
+    assert_eq!(legacy.string(1, 0x0409).unwrap(), "abc");
+}
+
 #[test]
 fn ordinary_dll_registration_and_legacy_loading() {
     let directory = std::env::temp_dir().join(format!("memory-module-test-{}", std::process::id()));
@@ -192,6 +271,7 @@ fn ordinary_dll_registration_and_legacy_loading() {
     build_fixture(&fixture, None);
     add_resources(&fixture);
     let bytes = fs::read(&fixture).unwrap();
+    rust_api_owns_modules_and_copies_resources(&bytes);
     for mut state in [
         CallbackState {
             fail_commit: true,

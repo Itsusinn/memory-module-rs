@@ -1,7 +1,7 @@
 # memory-module-rs
 
-The `memory-module` crate provides low-level APIs for loading Windows
-DLLs/EXEs from memory.
+The `memory-module` crate loads Windows DLLs/EXEs from memory through an owned
+`Library`, typed `Symbol` borrows and `Result` errors.
 
 The crate implements PE loading, resource lookup and native module registration
 through a Rust API. Custom callbacks use the Rust calling convention.
@@ -10,6 +10,31 @@ Windows bindings use `windows-sys`. Allocation and symbol pointers use
 Custom callbacks using `winapi`'s opaque pointer types must adopt these types.
 PE file headers and sections use `object`; registration uses `iced-x86` on
 x86/x64 and `yaxpeax-arm` on ARM64 to decode native loader instructions.
+
+## Rust API
+
+```rust,no_run
+use memory_module::Library;
+
+# unsafe fn example(bytes: &[u8]) -> std::io::Result<()> {
+// SAFETY: the caller has verified the DLL and its initialization/teardown contracts.
+let library = unsafe { Library::load(bytes)? };
+let add = unsafe {
+    library.get::<unsafe extern "C" fn(i32, i32) -> i32>(c"FixtureAdd")?
+};
+assert_eq!(unsafe { add(17, 25) }, 42);
+let text = library.string(1, 0x0409)?;
+# Ok(())
+# }
+```
+
+Loading native code and selecting an export's type remain `unsafe`.
+`Library` unloads automatically; `Symbol` borrows cannot outlive it. Copied
+function pointers and native references still require the caller to keep it
+alive. Resource reads return owned `Vec<u8>` and UTF-16 strings return `String`.
+Modules are not `Send`/`Sync`; callers must audit DLL-specific threading before
+sharing them. The previous functions remain available at the root and under
+`raw` for compatibility and custom allocation/dependency callbacks.
 
 ## Validation
 
@@ -36,13 +61,13 @@ and is maintained separately from the upstream bindings.
 ## Optional module registration
 
 On Windows x86/x64/ARM64 MSVC, enable `module-registration` and call
-`MemoryLoadLibraryRegistered(data, size, name)`. The caller supplies DLL bytes
-and a UTF-16 basename containing 1..=200 ASCII letters, digits, underscores or
+`unsafe { Library::load_registered(bytes, name) }`. The caller supplies DLL bytes
+and a Rust string containing 1..=200 ASCII letters, digits, underscores or
 hyphens. A unique address suffix and `.dll` are appended.
 
 The loader registers the image before TLS callbacks and process attach, so
 Windows module queries resolve addresses to this DLL. It unregisters after
-process detach. Release the handle with `MemoryFreeLibrary` after all calls,
+process detach. Drop the library after all calls,
 callbacks and native references have ended. Native handles obtained through
 module queries must not be used to unload the image's owning reference.
 

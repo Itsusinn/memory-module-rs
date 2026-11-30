@@ -12,6 +12,8 @@ Rust implementation of Joachim Bauch's MemoryModule.
 use std::ffi::{c_char, c_void};
 use windows_sys::core::BOOL;
 
+mod library;
+pub use library::{Library, ResourceKey, Symbol};
 mod loader;
 #[cfg(all(
     feature = "module-registration",
@@ -52,3 +54,18 @@ pub type custom_load_library_fn = unsafe fn(*const c_char, *mut c_void) -> HCUST
 pub type custom_get_proc_address_fn =
     unsafe fn(HCUSTOMMODULE, *const c_char, *mut c_void) -> *mut c_void;
 pub type custom_free_library_fn = unsafe fn(HCUSTOMMODULE, *mut c_void);
+
+/// Low-level compatibility API with raw handles and custom callbacks.
+/// Prefer [`Library`] for owned modules and lifetime-bound symbols.
+pub mod raw {
+    #[cfg(feature = "module-registration")]
+    pub use crate::MemoryLoadLibraryRegistered;
+    pub use crate::{
+        HCUSTOMMODULE, HMEMORYMODULE, HMEMORYRSRC, MemoryCallEntryPoint, MemoryDefaultAlloc,
+        MemoryDefaultFree, MemoryDefaultFreeLibrary, MemoryDefaultGetProcAddress,
+        MemoryDefaultLoadLibrary, MemoryFindResource, MemoryFindResourceEx, MemoryFreeLibrary,
+        MemoryGetProcAddress, MemoryLoadLibrary, MemoryLoadLibraryEx, MemoryLoadResource,
+        MemoryLoadString, MemoryLoadStringEx, MemorySizeofResource, custom_alloc_fn,
+        custom_free_fn, custom_free_library_fn, custom_get_proc_address_fn, custom_load_library_fn,
+    };
+}

@@ -135,6 +135,17 @@ unsafe fn find(
     typ: *const c_char,
     language: u16,
 ) -> ResourceResult<HMEMORYRSRC> {
+    let typ = unsafe { Key::from_ansi(typ, ERROR_RESOURCE_TYPE_NOT_FOUND)? };
+    let name = unsafe { Key::from_ansi(name, ERROR_RESOURCE_NAME_NOT_FOUND)? };
+    unsafe { find_keys(module, &name, &typ, language) }
+}
+
+unsafe fn find_keys(
+    module: &Module,
+    name: &Key,
+    typ: &Key,
+    language: u16,
+) -> ResourceResult<HMEMORYRSRC> {
     let (rva, size) = unsafe { module.directory(usize::from(IMAGE_DIRECTORY_ENTRY_RESOURCE)) };
     if size == 0 {
         return Err(ERROR_RESOURCE_DATA_NOT_FOUND);
@@ -143,10 +154,8 @@ unsafe fn find(
         return Err(ERROR_BAD_EXE_FORMAT);
     }
     let tree = unsafe { slice::from_raw_parts(module.address::<u8>(rva, size)?, size) };
-    let typ = unsafe { Key::from_ansi(typ, ERROR_RESOURCE_TYPE_NOT_FOUND)? };
-    let types = subdirectory(lookup(tree, 0, &typ, ERROR_RESOURCE_TYPE_NOT_FOUND)?)?;
-    let name = unsafe { Key::from_ansi(name, ERROR_RESOURCE_NAME_NOT_FOUND)? };
-    let languages = subdirectory(lookup(tree, types, &name, ERROR_RESOURCE_NAME_NOT_FOUND)?)?;
+    let types = subdirectory(lookup(tree, 0, typ, ERROR_RESOURCE_TYPE_NOT_FOUND)?)?;
+    let languages = subdirectory(lookup(tree, types, name, ERROR_RESOURCE_NAME_NOT_FOUND)?)?;
     let language = if language == 0 {
         unsafe { GetThreadLocale() as u16 }
     } else {
@@ -169,6 +178,30 @@ unsafe fn find(
     let length = u32::from_le_bytes(field(entry, 4)?) as usize;
     unsafe { module.address::<u8>(address, length)? };
     Ok(entry.as_ptr().cast())
+}
+
+pub(crate) unsafe fn copy_resource(
+    module: HMEMORYMODULE,
+    name: crate::ResourceKey<'_>,
+    typ: crate::ResourceKey<'_>,
+    language: u16,
+) -> ResourceResult<Vec<u8>> {
+    let key = |value| match value {
+        crate::ResourceKey::Id(id) => Key::Id(id),
+        crate::ResourceKey::Name(name) => Key::Name(name.encode_utf16().collect()),
+    };
+    // SAFETY: Library owns the module; its unsafe constructor requires stable,
+    // readable metadata. This entry has been bounded by find_keys.
+    unsafe {
+        let module = &*module.cast::<Module>();
+        let resource = find_keys(module, &key(name), &key(typ), language)?;
+        let rva = resource.cast::<u32>().read_unaligned() as usize;
+        let length = resource.cast::<u32>().add(1).read_unaligned() as usize;
+        if length > isize::MAX as usize {
+            return Err(ERROR_BAD_EXE_FORMAT);
+        }
+        Ok(slice::from_raw_parts(module.address::<u8>(rva, length)?, length).to_vec())
+    }
 }
 
 /// Find a resource using the current thread's language.

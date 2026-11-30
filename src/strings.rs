@@ -88,7 +88,7 @@ pub unsafe fn MemoryLoadStringEx(
     unsafe { copy_to_ansi_buffer(text, buffer.cast(), max_size as usize) }
 }
 
-fn string_at(mut bytes: &[u8], slot: usize) -> Option<&[u8]> {
+pub(crate) fn string_at(mut bytes: &[u8], slot: usize) -> Option<&[u8]> {
     for index in 0..=slot {
         let (length, contents) = bytes.split_first_chunk::<2>()?;
         let byte_count = usize::from(u16::from_le_bytes(*length)) * 2;

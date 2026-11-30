@@ -531,7 +531,6 @@ fn report(result: LoadResult<HMEMORYMODULE>) -> HMEMORYMODULE {
     }
 }
 
-/// Load a trusted PE image. The input must remain readable for the call.
 /// Load a PE image from readable, trusted DLL/EXE bytes.
 ///
 /// # Safety
@@ -581,7 +580,7 @@ pub unsafe fn MemoryLoadLibraryEx(
 /// Load a trusted DLL and register its native module identity.
 ///
 /// Name is a UTF-16 stem of 1..=200 ASCII letters, digits, hyphens or underscores.
-/// A unique address suffix and .dll are appended. Windows x64/ARM64 MSVC only.
+/// A unique address suffix and .dll are appended. Windows x86/x64/ARM64 MSVC only.
 ///
 /// # Safety
 /// Data must satisfy MemoryLoadLibrary requirements. Name must be a readable
