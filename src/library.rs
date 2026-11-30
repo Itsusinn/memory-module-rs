@@ -12,8 +12,6 @@ use std::{
     ops::Deref,
     ptr::NonNull,
 };
-#[cfg(feature = "module-registration")]
-use windows_sys::Win32::Foundation::ERROR_INVALID_NAME;
 use windows_sys::Win32::Foundation::ERROR_RESOURCE_NAME_NOT_FOUND;
 
 /// An owned in-memory PE image, unloaded when dropped.
@@ -28,9 +26,8 @@ use windows_sys::Win32::Foundation::ERROR_RESOURCE_NAME_NOT_FOUND;
 /// fn requires_send<T: Send>() {}
 /// requires_send::<memory_module::Library>();
 /// ```
-#[derive(Debug)]
 pub struct Library {
-    handle: NonNull<c_void>,
+    handle: NonNull<crate::loader::Module>,
 }
 
 /// A numeric or UTF-8 resource identifier. Names are converted to UTF-16.
@@ -85,14 +82,8 @@ impl Library {
     /// keep this Rust owner alive and must be released before it is dropped.
     #[cfg(feature = "module-registration")]
     pub unsafe fn load_registered(bytes: &[u8], name: &str) -> io::Result<Self> {
-        if name.is_empty()
-            || name.len() > 200
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(io::Error::from_raw_os_error(ERROR_INVALID_NAME as i32));
-        }
+        crate::names::validate(name.encode_utf16())
+            .map_err(|code| io::Error::from_raw_os_error(code as i32))?;
         let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
         // SAFETY: name is validated and terminated; bytes is a readable slice.
         // The caller establishes the native-code and lifetime requirements.
@@ -103,7 +94,7 @@ impl Library {
     }
 
     fn from_handle(handle: crate::HMEMORYMODULE) -> io::Result<Self> {
-        NonNull::new(handle.cast_mut())
+        NonNull::new(handle.cast_mut().cast())
             .map(|handle| Self { handle })
             .ok_or_else(io::Error::last_os_error)
     }
@@ -119,7 +110,7 @@ impl Library {
     /// and keeping the library alive until asynchronous work has completed.
     pub unsafe fn get<T: Copy>(&self, name: &CStr) -> io::Result<Symbol<'_, T>> {
         // SAFETY: CStr supplies a terminated name and self owns a live module.
-        let pointer = unsafe { MemoryGetProcAddress(self.handle.as_ptr(), name.as_ptr()) };
+        let pointer = unsafe { MemoryGetProcAddress(self.handle.as_ptr().cast(), name.as_ptr()) };
         // SAFETY: the caller supplies the exact pointer type and its lifetime.
         unsafe { self.typed_symbol(pointer) }
     }
@@ -132,7 +123,7 @@ impl Library {
         // SAFETY: low pointer values represent ordinals in the raw interface.
         let pointer = unsafe {
             MemoryGetProcAddress(
-                self.handle.as_ptr(),
+                self.handle.as_ptr().cast(),
                 std::ptr::without_provenance(usize::from(ordinal)),
             )
         };
@@ -169,7 +160,7 @@ impl Library {
     ) -> io::Result<Vec<u8>> {
         // SAFETY: self owns the module, and loading requires metadata to remain
         // readable and stable. Keys are Rust values, without encoded pointers.
-        unsafe { crate::resources::copy_resource(self.handle.as_ptr(), name, kind, language) }
+        unsafe { crate::resources::copy_resource(self.handle.as_ref(), name, kind, language) }
             .map_err(|code| io::Error::from_raw_os_error(code as i32))
     }
 
@@ -178,19 +169,13 @@ impl Library {
     /// Language selection matches [`Library::resource`]. Invalid UTF-16 is an
     /// `InvalidData` error, rather than a lossy or locale-dependent conversion.
     pub fn string(&self, id: u32, language: u16) -> io::Result<String> {
-        let block = u16::try_from(id / 16 + 1)
-            .map_err(|_| io::Error::from_raw_os_error(ERROR_RESOURCE_NAME_NOT_FOUND as i32))?;
+        let (block, slot) = crate::resources::string_table::location(id)
+            .map_err(|code| io::Error::from_raw_os_error(code as i32))?;
         let bytes = self.resource(ResourceKey::Id(block), ResourceKey::Id(6), language)?;
-        let text = crate::strings::string_at(&bytes, (id % 16) as usize)
+        let text = crate::resources::string_table::string_at(&bytes, slot)
             .filter(|text| !text.is_empty())
             .ok_or_else(|| io::Error::from_raw_os_error(ERROR_RESOURCE_NAME_NOT_FOUND as i32))?;
-        let wide: Vec<_> = text
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect();
+        let wide: Vec<_> = crate::resources::string_table::utf16_units(text).collect();
         String::from_utf16(&wide).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 }
@@ -200,7 +185,7 @@ impl Drop for Library {
         // SAFETY: this is the unique Rust owner. Borrowed symbols cannot be
         // used after this drop; foreign users must obey the load/get contracts.
         // The raw loader retains an image if native unregistration fails.
-        unsafe { MemoryFreeLibrary(self.handle.as_ptr()) };
+        unsafe { MemoryFreeLibrary(self.handle.as_ptr().cast()) };
     }
 }
 
@@ -209,5 +194,13 @@ impl<T: Copy> Deref for Symbol<'_, T> {
 
     fn deref(&self) -> &T {
         &self.value
+    }
+}
+
+impl std::fmt::Debug for Library {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Library")
+            .field("handle", &self.handle)
+            .finish()
     }
 }

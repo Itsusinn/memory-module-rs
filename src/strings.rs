@@ -5,6 +5,7 @@
 
 #![allow(non_snake_case)]
 
+use crate::resources::string_table::{location, string_at, utf16_units};
 use crate::{HMEMORYMODULE, MemoryFindResourceEx, MemoryLoadResource, MemorySizeofResource};
 use std::{
     ffi::{c_char, c_int},
@@ -15,7 +16,6 @@ use windows_sys::Win32::Foundation::{
 };
 
 const RT_STRING: *const c_char = 6 as *const c_char;
-const STRINGS_PER_BLOCK: u32 = 16;
 
 /// Load a string resource using the current thread's language.
 ///
@@ -50,16 +50,21 @@ pub unsafe fn MemoryLoadStringEx(
         return 0;
     }
 
-    let block_id = (id / STRINGS_PER_BLOCK + 1) as usize;
-    if block_id > usize::from(u16::MAX) {
+    let Ok((block_id, slot)) = location(id) else {
         unsafe {
             buffer.write(0);
             SetLastError(ERROR_RESOURCE_NAME_NOT_FOUND);
         }
         return 0;
-    }
-    let resource =
-        unsafe { MemoryFindResourceEx(module, block_id as *const c_char, RT_STRING, language) };
+    };
+    let resource = unsafe {
+        MemoryFindResourceEx(
+            module,
+            std::ptr::without_provenance(usize::from(block_id)),
+            RT_STRING,
+            language,
+        )
+    };
     if resource.is_null() {
         unsafe { buffer.write(0) };
         return 0;
@@ -76,7 +81,6 @@ pub unsafe fn MemoryLoadStringEx(
     // The resource handle describes bytes in the live module. Parsing uses
     // byte offsets so the resource can be read without alignment assumptions.
     let bytes = unsafe { slice::from_raw_parts(data, size) };
-    let slot = (id % STRINGS_PER_BLOCK) as usize;
     let Some(text) = string_at(bytes, slot).filter(|value| !value.is_empty()) else {
         unsafe {
             buffer.write(0);
@@ -88,27 +92,8 @@ pub unsafe fn MemoryLoadStringEx(
     unsafe { copy_to_ansi_buffer(text, buffer.cast(), max_size as usize) }
 }
 
-pub(crate) fn string_at(mut bytes: &[u8], slot: usize) -> Option<&[u8]> {
-    for index in 0..=slot {
-        let (length, contents) = bytes.split_first_chunk::<2>()?;
-        let byte_count = usize::from(u16::from_le_bytes(*length)) * 2;
-        let text = contents.get(..byte_count)?;
-        if index == slot {
-            return Some(text);
-        }
-        bytes = &contents[byte_count..];
-    }
-    None
-}
-
 unsafe fn copy_to_ansi_buffer(text: &[u8], buffer: *mut c_char, capacity: usize) -> c_int {
-    let mut wide: Vec<_> = text
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .copied()
-        .map(u16::from_le_bytes)
-        .collect();
+    let mut wide: Vec<_> = utf16_units(text).collect();
     wide.push(0);
     // Keep the existing CRT locale conversion, with a terminated source that
     // cannot read into the next entry in the resource block.
@@ -129,16 +114,6 @@ unsafe fn copy_to_ansi_buffer(text: &[u8], buffer: *mut c_char, capacity: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn string_slots_are_length_prefixed_and_bounded() {
-        let block = b"\x01\x00a\x00\x00\x00\x02\x00b\x00c\x00";
-        assert_eq!(string_at(block, 0), Some(&b"a\x00"[..]));
-        assert_eq!(string_at(block, 1), Some(&[][..]));
-        assert_eq!(string_at(block, 2), Some(&b"b\x00c\x00"[..]));
-        assert_eq!(string_at(block, 3), None);
-        assert_eq!(string_at(&block[..9], 2), None);
-    }
 
     #[test]
     #[cfg_attr(miri, ignore = "Windows CRT wcstombs requires a native test")]

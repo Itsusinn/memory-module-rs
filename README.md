@@ -36,6 +36,40 @@ Modules are not `Send`/`Sync`; callers must audit DLL-specific threading before
 sharing them. The previous functions remain available at the root and under
 `raw` for compatibility and custom allocation/dependency callbacks.
 
+## Internal structure
+
+| Area | Responsibility |
+| --- | --- |
+| `library.rs` | Owned public API and lifetime-bound symbols. |
+| `loader/api.rs`, `loader/callbacks.rs` | Raw compatibility handles and custom/system callbacks. |
+| `loader/pe.rs` | Borrowed PE headers and sections parsed with `object`, without unsafe code. |
+| `loader/image.rs`, `mapping.rs`, `sections.rs` | Image bounds, allocation, copying and page permissions. |
+| `loader/imports.rs`, `exports.rs`, `relocations.rs`, `lifecycle.rs` | Separate loading phases, symbol lookup and native initialization/teardown. |
+| `registration/` | Private layouts, read-only discovery, instruction decoding, locks and native table transactions. |
+| `resources/tree.rs`, `resources/string_table.rs` | Bounded resource and UTF-16 parsing, without unsafe code. |
+
+The loading pipeline borrows input bytes, validates the PE layout, allocates
+an owned `Box<Module>`, copies sections, relocates, resolves imports, sets page
+permissions, then registers and initializes native code. Only a successful load
+transfers the box into a raw handle. Failures use the same teardown path as
+normal unloading: detach, unregister, unload dependencies, then free the image.
+If native unregistration fails, all owners are retained because Windows still
+references them; raw handles can retry teardown.
+
+Image views and resource metadata borrow their owner. Section headers are
+borrowed directly from `object` instead of copied into a second representation.
+Export strings are read only through their NUL terminator, without creating a
+slice over unrelated image pages. Process-memory reads accept only audited
+native value types; a `Copy` bound alone does not establish byte validity.
+These layouts can contain padding, so they do not satisfy `object::pod::Pod`.
+Loader and image-table locks use RAII guards. The crate denies implicit unsafe
+operations inside unsafe functions; loading and calling native code still
+require the public safety contracts.
+
+Custom callbacks remain function pointers to preserve the compatibility API.
+Resource-name case folding is passed to the pure parser as a statically
+dispatched function, retaining the CRT locale behavior at the native boundary.
+
 ## Validation
 
 The crate uses Rust edition 2024. CI runs native Windows DLL tests and Miri

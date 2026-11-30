@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #![allow(non_camel_case_types)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 /*! Load DLLs/EXEs from memory on Windows.
 
@@ -15,6 +16,8 @@ use windows_sys::core::BOOL;
 mod library;
 pub use library::{Library, ResourceKey, Symbol};
 mod loader;
+#[cfg(feature = "module-registration")]
+mod names;
 #[cfg(all(
     feature = "module-registration",
     not(all(
