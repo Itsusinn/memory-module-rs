@@ -31,6 +31,10 @@ allocation/dependency callbacks.
 
 ## Native module registration
 
+Module registration makes an in-memory DLL visible to Windows module queries
+such as `GetModuleHandleExW` and `GetModuleFileNameW`, supporting DLLs that need
+to identify their own module.
+
 Enable `module-registration` on Windows x86/x64/ARM64 MSVC:
 
 ```rust,ignore
@@ -38,8 +42,7 @@ let library = unsafe { Library::load_registered(bytes, "my_module")? };
 ```
 
 Names accept 1..=200 ASCII letters, digits, underscores or hyphens; a unique
-suffix and `.dll` are appended. Windows module queries can then resolve the
-image. Do not unload it through native module handles.
+suffix and `.dll` are appended. Do not unload it through native module handles.
 
 Registration uses private Windows layouts and returns `ERROR_NOT_SUPPORTED` for
 unrecognized layouts or static TLS. Static TLS allocation, thread attach/detach
