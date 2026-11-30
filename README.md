@@ -9,7 +9,7 @@ through a Rust API. Custom callbacks use the Rust calling convention.
 ## Validation
 
 The crate uses Rust edition 2024. CI runs native Windows DLL tests and Miri
-with `-Zmiri-strict-provenance` for 64-bit and 32-bit targets. Miri checks
+with `-Zmiri-strict-provenance` for x64, ARM64 and 32-bit targets. Miri checks
 PE reads, image bounds, relocations, resource parsing and intrusive lists.
 Windows DLL execution, private loader APIs and CRT conversion use native tests.
 
@@ -20,13 +20,14 @@ registration and a generic fix that preserves PE section sizes. Callers
 supply their own DLL bytes and names. The previous Wintun-specific feature
 has been replaced by `module-registration`.
 
-Registration is tested with a small Rust DLL and Wintun on Windows 10/11 x64.
+Registration is tested with a small Rust DLL and Wintun on Windows 10/11 x64
+and Windows 11 ARM64 (build 26300.9457).
 This is a downstream extension
 and is maintained separately from the upstream bindings.
 
 ## Optional module registration
 
-On Windows 10/11 x64 MSVC, enable `module-registration` and call
+On Windows x64/ARM64 MSVC, enable `module-registration` and call
 `MemoryLoadLibraryRegistered(data, size, name)`. The caller supplies DLL bytes
 and a UTF-16 basename containing 1..=200 ASCII letters, digits, underscores or
 hyphens. A unique address suffix and `.dll` are appended.

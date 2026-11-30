@@ -17,12 +17,15 @@ use winapi::shared::ntdef::LPCSTR;
 mod loader;
 #[cfg(all(
     feature = "module-registration",
-    not(all(target_arch = "x86_64", target_env = "msvc"))
+    not(all(
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_env = "msvc"
+    ))
 ))]
-compile_error!("module-registration requires x86_64-pc-windows-msvc");
+compile_error!("module-registration requires x86_64 or aarch64 Windows MSVC");
 #[cfg(all(
     feature = "module-registration",
-    target_arch = "x86_64",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     target_env = "msvc"
 ))]
 mod registration;

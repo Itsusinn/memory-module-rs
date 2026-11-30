@@ -2,7 +2,6 @@
 // See LICENSE-MIT for the original MIT license.
 use std::{
     cell::{Cell, UnsafeCell},
-    convert::TryInto,
     mem::{MaybeUninit, offset_of, size_of, zeroed},
     ptr::{self, null_mut},
 };
@@ -19,6 +18,121 @@ use windows_sys::Win32::{
         Threading::{AcquireSRWLockExclusive, GetCurrentProcess, ReleaseSRWLockExclusive, SRWLOCK},
     },
 };
+
+#[cfg(any(target_arch = "aarch64", test))]
+mod arm64;
+
+#[cfg(target_arch = "x86_64")]
+use std::convert::TryInto;
+
+#[cfg(target_arch = "aarch64")]
+fn function_span(base: usize, size: usize, code: usize, limit: usize) -> Option<usize> {
+    let mut image_base = 0;
+    let function = unsafe { RtlLookupFunctionEntry(code, &mut image_base, null_mut()) };
+    let [begin, unwind] = read::<[u32; 2]>(function as usize)?;
+    if image_base != base {
+        return None;
+    }
+    let instructions = match unwind & 3 {
+        0 => {
+            let address = base.checked_add(unwind as usize)?;
+            if !inside(address, base, size, 4) {
+                return None;
+            }
+            read::<u32>(address)? & 0x3ffff
+        }
+        1 | 2 => (unwind >> 2) & 0x7ff,
+        _ => return None,
+    } as usize;
+    let start = base.checked_add(begin as usize)?;
+    if code < start || !inside(start, base, size, instructions * 4) {
+        return None;
+    }
+    Some(
+        start
+            .checked_add(instructions * 4)?
+            .checked_sub(code)?
+            .min(limit),
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+fn code_words(address: usize, length: usize) -> Option<Vec<u32>> {
+    (0..length / 4).map(|i| read(address + i * 4)).collect()
+}
+
+#[cfg(target_arch = "aarch64")]
+fn find_image_lock(
+    base: usize,
+    nt_address: usize,
+    nt: &IMAGE_NT_HEADERS,
+    table: *mut ImageTable,
+) -> Option<*mut SRWLOCK> {
+    let wrapper =
+        unsafe { GetProcAddress(base as _, c"RtlPcToFileHeader".as_ptr().cast())? } as usize;
+    let release =
+        unsafe { GetProcAddress(base as _, c"RtlReleaseSRWLockShared".as_ptr().cast())? } as usize;
+    let size = nt.OptionalHeader.SizeOfImage as usize;
+    let code = code_words(wrapper, function_span(base, size, wrapper, 256)?)?;
+    let writable = sections(base, nt_address, nt)?;
+    let mut found = None;
+    for (i, word) in code.iter().enumerate() {
+        let Some(target) =
+            arm64::branch(*word, wrapper + i * 4).filter(|&target| inside(target, base, size, 4))
+        else {
+            continue;
+        };
+        let Some(length) = function_span(base, size, target, 1024) else {
+            continue;
+        };
+        let words = code_words(target, length)?;
+        let Some(reference) = words.windows(2).enumerate().find_map(|(i, pair)| {
+            arm64::address(pair[0], pair[1], target + i * 4)
+                .filter(|&(_, address)| address == table as usize)
+                .map(|_| i)
+        }) else {
+            continue;
+        };
+        for (i, pair) in words[..reference].windows(2).enumerate() {
+            let Some((register, lock)) = arm64::address(pair[0], pair[1], target + i * 4) else {
+                continue;
+            };
+            // A callee-saved address register must be used by both the inline
+            // shared acquisition and the native shared release.
+            if !(19..=28).contains(&register)
+                || lock & 7 != 0
+                || !writable.iter().any(|(section, start)| {
+                    &section.Name == b".data\0\0\0"
+                        && section.Characteristics & 0x80000000 != 0
+                        && inside(
+                            lock,
+                            *start,
+                            unsafe { *section.Misc.VirtualSize() } as usize,
+                            size_of::<SRWLOCK>(),
+                        )
+                })
+            {
+                continue;
+            }
+            let acquired = words[i + 2..reference]
+                .windows(3)
+                .any(|code| arm64::acquire(code, register));
+            let released = words[reference + 2..]
+                .windows(2)
+                .enumerate()
+                .any(|(j, code)| {
+                    arm64::release(code, target + (reference + 2 + j) * 4, register, release)
+                });
+            if acquired && released {
+                if found.is_some() && found != Some(lock) {
+                    return None;
+                }
+                found = Some(lock);
+            }
+        }
+    }
+    found.map(|address| address as _)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -419,6 +533,7 @@ fn find_images(base: usize, nt_address: usize, nt: &IMAGE_NT_HEADERS) -> Option<
     found
 }
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RuntimeFunction {
@@ -426,6 +541,7 @@ struct RuntimeFunction {
     end: u32,
     unwind: u32,
 }
+#[cfg(target_arch = "x86_64")]
 fn chains_to(base: usize, size: usize, mut function: RuntimeFunction, begin: u32) -> Option<bool> {
     for _ in 0..16 {
         let unwind = base + function.unwind as usize;
@@ -447,6 +563,7 @@ fn chains_to(base: usize, size: usize, mut function: RuntimeFunction, begin: u32
     }
     Some(false)
 }
+#[cfg(target_arch = "x86_64")]
 fn function_span(base: usize, size: usize, code: usize, limit: usize) -> Option<usize> {
     unsafe {
         let mut image_base = 0;
@@ -473,10 +590,12 @@ fn function_span(base: usize, size: usize, code: usize, limit: usize) -> Option<
         Some((base + end).checked_sub(code)?.min(limit))
     }
 }
+#[cfg(target_arch = "x86_64")]
 fn relative(code: &[u8], base: usize, displacement: usize, end: usize) -> Option<usize> {
     let bytes: [u8; 4] = code.get(displacement..displacement + 4)?.try_into().ok()?;
     Some((base + end).wrapping_add_signed(i32::from_le_bytes(bytes) as isize))
 }
+#[cfg(target_arch = "x86_64")]
 fn find_image_lock(
     base: usize,
     nt_address: usize,
@@ -777,7 +896,10 @@ pub(crate) unsafe fn register(
         let hash = export!("RtlHashUnicodeString", HashName);
         let _guard = LoaderGuard::acquire(lock, unlock)?;
         let peb: usize;
+        #[cfg(target_arch = "x86_64")]
         core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, preserves_flags, readonly));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("ldr {}, [x18, #0x60]", out(reg) peb, options(nostack, preserves_flags, readonly));
         let ldr = read::<usize>(peb + 0x18).ok_or(ERROR_NOT_SUPPORTED)?;
         let live_entry = find_entry(ldr + 0x10, ntdll as usize).ok_or(ERROR_NOT_SUPPORTED)?;
         let entry = read::<LdrEntry>(live_entry).ok_or(ERROR_NOT_SUPPORTED)?;
@@ -977,6 +1099,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn relative_targets_and_ranges_are_checked() {
         let instruction = [0xe8, 0xfb, 0xff, 0xff, 0xff];
         assert_eq!(relative(&instruction, 0x1000, 1, 5), Some(0x1000));

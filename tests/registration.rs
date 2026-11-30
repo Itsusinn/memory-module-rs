@@ -141,15 +141,23 @@ unsafe fn owner(address: *const c_void) -> *mut c_void {
 }
 
 fn build_fixture(path: &Path, variant: Option<&str>) {
+    if let Some(directory) = std::env::var_os("MEMORY_MODULE_FIXTURE_DIR") {
+        let name = format!("{}.dll", variant.unwrap_or("fixture"));
+        fs::copy(Path::new(&directory).join(name), path).unwrap();
+        return;
+    }
     let mut rustc =
         std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
     rustc.args([
         "--edition=2024",
         "--crate-type=cdylib",
-        "--target=x86_64-pc-windows-msvc",
         "-Cpanic=abort",
         "-Copt-level=2",
     ]);
+    rustc.arg(format!(
+        "--target={}-pc-windows-msvc",
+        std::env::consts::ARCH
+    ));
     if variant != Some("static_tls") {
         rustc.arg("-Clink-arg=/ENTRY:DllMain");
     }
@@ -239,6 +247,18 @@ fn ordinary_dll_registration_and_legacy_loading() {
         let query: unsafe extern "C" fn() -> *mut c_void =
             std::mem::transmute(MemoryGetProcAddress(first, c"FixtureOwner".as_ptr().cast()));
         assert_eq!(query(), base);
+        let entry = MemoryGetProcAddress(first, c"DllMain".as_ptr());
+        assert!(!entry.is_null());
+        let mut unwind_base = 0;
+        assert!(
+            !windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry(
+                entry as _,
+                &mut unwind_base,
+                std::ptr::null_mut()
+            )
+            .is_null()
+        );
+        assert_eq!(unwind_base as *mut c_void, base);
         let ntdll = GetModuleHandleW(windows_sys::w!("ntdll.dll"));
         let lookup: unsafe extern "system" fn(*const c_void, *mut *mut c_void) -> *mut c_void =
             std::mem::transmute(

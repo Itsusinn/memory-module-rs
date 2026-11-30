@@ -29,6 +29,16 @@ use windows_sys::Win32::{
 type LoadResult<T> = Result<T, u32>;
 type Entry = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
 
+const fn machine() -> u16 {
+    if cfg!(target_arch = "aarch64") {
+        0xaa64
+    } else if cfg!(target_arch = "x86_64") {
+        0x8664
+    } else {
+        0x14c
+    }
+}
+
 pub(crate) struct Module {
     headers: *mut IMAGE_NT_HEADERS,
     base: *mut u8,
@@ -370,13 +380,8 @@ unsafe fn load(
         }
         let offset = dos.e_lfanew as usize;
         let nt: IMAGE_NT_HEADERS = read_file(file, offset)?;
-        let machine = if cfg!(target_pointer_width = "64") {
-            0x8664
-        } else {
-            0x14c
-        };
         if nt.Signature != 0x4550
-            || nt.FileHeader.Machine != machine
+            || nt.FileHeader.Machine != machine()
             || nt.FileHeader.SizeOfOptionalHeader as usize != size_of::<IMAGE_OPTIONAL_HEADER>()
             || nt.FileHeader.NumberOfSections == 0
             || !nt.OptionalHeader.SectionAlignment.is_power_of_two()
@@ -548,7 +553,7 @@ pub unsafe fn MemoryLoadLibraryEx(
 /// Load a trusted DLL and register its native module identity.
 ///
 /// Name is a UTF-16 stem of 1..=200 ASCII letters, digits, hyphens or underscores.
-/// A unique address suffix and .dll are appended. Windows 10/11 x64 MSVC only.
+/// A unique address suffix and .dll are appended. Windows x64/ARM64 MSVC only.
 ///
 /// # Safety
 /// Data must satisfy MemoryLoadLibrary requirements. Name must be a readable
