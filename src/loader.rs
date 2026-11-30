@@ -12,17 +12,31 @@ use std::{
     ptr::{self, null_mut},
     slice,
 };
-use winapi::shared::winerror::*;
-use winapi::um::winnt::{
-    IMAGE_BASE_RELOCATION, IMAGE_DOS_HEADER, IMAGE_EXPORT_DIRECTORY, IMAGE_IMPORT_DESCRIPTOR,
-    IMAGE_NT_HEADERS, IMAGE_OPTIONAL_HEADER, IMAGE_SECTION_HEADER, IMAGE_TLS_DIRECTORY,
+#[cfg(target_pointer_width = "32")]
+use windows_sys::Win32::System::{
+    Diagnostics::Debug::{
+        IMAGE_NT_HEADERS32 as IMAGE_NT_HEADERS, IMAGE_OPTIONAL_HEADER32 as IMAGE_OPTIONAL_HEADER,
+    },
+    SystemServices::IMAGE_TLS_DIRECTORY32 as IMAGE_TLS_DIRECTORY,
+};
+#[cfg(target_pointer_width = "64")]
+use windows_sys::Win32::System::{
+    Diagnostics::Debug::{
+        IMAGE_NT_HEADERS64 as IMAGE_NT_HEADERS, IMAGE_OPTIONAL_HEADER64 as IMAGE_OPTIONAL_HEADER,
+    },
+    SystemServices::IMAGE_TLS_DIRECTORY64 as IMAGE_TLS_DIRECTORY,
 };
 use windows_sys::Win32::{
-    Foundation::{FreeLibrary, GetLastError, SetLastError},
+    Foundation::*,
     System::{
+        Diagnostics::Debug::IMAGE_SECTION_HEADER,
         LibraryLoader::{GetProcAddress, LoadLibraryA},
         Memory::*,
         SystemInformation::{GetNativeSystemInfo, SYSTEM_INFO},
+        SystemServices::{
+            IMAGE_BASE_RELOCATION, IMAGE_DOS_HEADER, IMAGE_EXPORT_DIRECTORY,
+            IMAGE_IMPORT_DESCRIPTOR,
+        },
     },
 };
 
@@ -160,7 +174,7 @@ impl Module {
                     return Err(ERROR_OUTOFMEMORY);
                 }
                 self.dependencies.push(handle);
-                let original = *descriptor.u.OriginalFirstThunk();
+                let original = descriptor.Anonymous.OriginalFirstThunk;
                 let thunk = if original == 0 {
                     descriptor.FirstThunk
                 } else {
@@ -415,7 +429,7 @@ unsafe fn load(
         }
         let preferred = nt.OptionalHeader.ImageBase as usize;
         let mut base = alloc(
-            preferred as LPVOID,
+            preferred as *mut c_void,
             aligned,
             MEM_RESERVE | MEM_COMMIT,
             PAGE_READWRITE,
@@ -458,7 +472,7 @@ unsafe fn load(
                 let count = section.SizeOfRawData as usize;
                 let destination = module.address::<u8>(
                     section.VirtualAddress as usize,
-                    count.max(*section.Misc.VirtualSize() as usize),
+                    count.max(section.Misc.VirtualSize as usize),
                 )?;
                 let start = section.PointerToRawData as usize;
                 if start > file.len() || count > file.len() - start {
@@ -595,7 +609,7 @@ pub unsafe fn MemoryLoadLibraryRegistered(
 /// # Safety
 /// Handle must be a live module. A name above 65535 must point to a readable C
 /// string. The returned pointer is valid only while the module is live.
-pub unsafe fn MemoryGetProcAddress(handle: HMEMORYMODULE, name: LPCSTR) -> FARPROC {
+pub unsafe fn MemoryGetProcAddress(handle: HMEMORYMODULE, name: *const c_char) -> *mut c_void {
     unsafe {
         let result = (|| -> LoadResult<*mut c_void> {
             let module = &*handle.cast::<Module>();
@@ -719,26 +733,31 @@ pub unsafe fn MemoryCallEntryPoint(handle: HMEMORYMODULE) -> i32 {
 /// # Safety
 /// Address, size and flags must satisfy the VirtualAlloc contract.
 pub unsafe fn MemoryDefaultAlloc(
-    address: LPVOID,
+    address: *mut c_void,
     size: usize,
     kind: u32,
     protect: u32,
     _: *mut c_void,
-) -> LPVOID {
+) -> *mut c_void {
     unsafe { VirtualAlloc(address.cast(), size, kind, protect).cast() }
 }
 /// Default VirtualFree callback.
 ///
 /// # Safety
 /// Address, size and flags must satisfy the VirtualFree contract.
-pub unsafe fn MemoryDefaultFree(address: LPVOID, size: usize, kind: u32, _: *mut c_void) -> i32 {
+pub unsafe fn MemoryDefaultFree(
+    address: *mut c_void,
+    size: usize,
+    kind: u32,
+    _: *mut c_void,
+) -> i32 {
     unsafe { VirtualFree(address.cast(), size, kind) }
 }
 /// Default system dependency loader.
 ///
 /// # Safety
 /// Name must point to a readable NUL-terminated dependency name.
-pub unsafe fn MemoryDefaultLoadLibrary(name: LPCSTR, _: *mut c_void) -> HCUSTOMMODULE {
+pub unsafe fn MemoryDefaultLoadLibrary(name: *const c_char, _: *mut c_void) -> HCUSTOMMODULE {
     unsafe { LoadLibraryA(name.cast()).cast() }
 }
 /// Default system symbol resolver.
@@ -747,10 +766,14 @@ pub unsafe fn MemoryDefaultLoadLibrary(name: LPCSTR, _: *mut c_void) -> HCUSTOMM
 /// Module must be live and name must be a valid symbol name or ordinal.
 pub unsafe fn MemoryDefaultGetProcAddress(
     module: HCUSTOMMODULE,
-    name: LPCSTR,
+    name: *const c_char,
     _: *mut c_void,
-) -> FARPROC {
-    unsafe { std::mem::transmute(GetProcAddress(module.cast_mut().cast(), name.cast())) }
+) -> *mut c_void {
+    unsafe {
+        GetProcAddress(module.cast_mut().cast(), name.cast()).map_or(ptr::null_mut(), |function| {
+            function as *const () as *mut c_void
+        })
+    }
 }
 /// Default system dependency release callback.
 ///

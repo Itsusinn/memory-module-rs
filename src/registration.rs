@@ -5,13 +5,16 @@ use std::{
     mem::{MaybeUninit, offset_of, size_of, zeroed},
     ptr::{self, null_mut},
 };
-use winapi::shared::winerror::*;
-use winapi::um::winnt::{IMAGE_NT_HEADERS, IMAGE_SECTION_HEADER};
+use windows_sys::Win32::Foundation::UNICODE_STRING as Unicode;
 use windows_sys::Win32::{
-    Foundation::{GetLastError, SetLastError},
+    Foundation::*,
     Storage::FileSystem::GetFullPathNameW,
     System::{
-        Diagnostics::Debug::{ReadProcessMemory, RtlLookupFunctionEntry},
+        Diagnostics::Debug::{
+            IMAGE_NT_HEADERS64 as IMAGE_NT_HEADERS, IMAGE_SECTION_HEADER, ReadProcessMemory,
+            RtlLookupFunctionEntry,
+        },
+        Kernel::{LIST_ENTRY as List, RTL_BALANCED_NODE as Node},
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
         Memory::{PAGE_READWRITE, VirtualProtect},
         SystemInformation::{GetSystemTimeAsFileTime, OSVERSIONINFOW},
@@ -107,7 +110,7 @@ fn find_image_lock(
                         && inside(
                             lock,
                             *start,
-                            unsafe { *section.Misc.VirtualSize() } as usize,
+                            unsafe { section.Misc.VirtualSize } as usize,
                             size_of::<SRWLOCK>(),
                         )
                 })
@@ -136,29 +139,9 @@ fn find_image_lock(
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct List {
-    next: *mut List,
-    previous: *mut List,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Node {
-    left: *mut Node,
-    right: *mut Node,
-    parent: usize,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct Tree {
     root: *mut Node,
     minimum: *mut Node,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Unicode {
-    length: u16,
-    capacity: u16,
-    buffer: *mut u16,
 }
 #[repr(C)]
 struct Ddag {
@@ -308,20 +291,20 @@ fn inside(address: usize, base: usize, size: usize, needed: usize) -> bool {
 }
 unsafe fn append(head: *mut List, entry: *mut List) {
     unsafe {
-        (*entry).previous = (*head).previous;
-        (*entry).next = head;
-        (*(*head).previous).next = entry;
-        (*head).previous = entry;
+        (*entry).Blink = (*head).Blink;
+        (*entry).Flink = head;
+        (*(*head).Blink).Flink = entry;
+        (*head).Blink = entry;
     }
 }
 unsafe fn remove(entry: *mut List) {
     unsafe {
-        (*(*entry).previous).next = (*entry).next;
-        (*(*entry).next).previous = (*entry).previous;
+        (*(*entry).Blink).Flink = (*entry).Flink;
+        (*(*entry).Flink).Blink = (*entry).Blink;
     }
 }
 fn find_entry(head: usize, base: usize) -> Option<usize> {
-    let mut link = read::<List>(head)?.next as usize;
+    let mut link = read::<List>(head)?.Flink as usize;
     for _ in 0..4096 {
         if link == head {
             return None;
@@ -330,30 +313,30 @@ fn find_entry(head: usize, base: usize) -> Option<usize> {
         if entry.base == base {
             return Some(link);
         }
-        link = entry.load.next as usize;
+        link = entry.load.Flink as usize;
     }
     None
 }
 fn name_hash(hash: HashName, name: Unicode) -> Option<u32> {
-    if !name.length.is_multiple_of(2) || name.length > name.capacity {
+    if !name.Length.is_multiple_of(2) || name.Length > name.MaximumLength {
         return None;
     }
-    let mut text = vec![0u16; name.length as usize / 2];
+    let mut text = vec![0u16; name.Length as usize / 2];
     let mut copied = 0;
     unsafe {
         if ReadProcessMemory(
             GetCurrentProcess(),
-            name.buffer.cast(),
+            name.Buffer.cast(),
             text.as_mut_ptr().cast(),
-            name.length as usize,
+            name.Length as usize,
             &mut copied,
         ) == 0
-            || copied != name.length as usize
+            || copied != name.Length as usize
         {
             return None;
         }
         let local = Unicode {
-            buffer: text.as_mut_ptr(),
+            Buffer: text.as_mut_ptr(),
             ..name
         };
         let mut value = 0;
@@ -365,7 +348,7 @@ fn find_tree(data: usize, size: usize, ntdll: usize) -> Option<*mut Tree> {
     let mut root = ntdll + offset_of!(LdrEntry, base_node);
     let mut remaining = 128;
     loop {
-        let parent = read::<Node>(root)?.parent & !7;
+        let parent = unsafe { read::<Node>(root)?.Anonymous2.ParentValue } & !7;
         if parent == 0 {
             break;
         }
@@ -377,7 +360,7 @@ fn find_tree(data: usize, size: usize, ntdll: usize) -> Option<*mut Tree> {
     }
     let mut minimum = root;
     for _ in 0..128 {
-        let next = read::<Node>(minimum)?.left as usize;
+        let next = unsafe { read::<Node>(minimum)?.Anonymous1.Anonymous.Left } as usize;
         if next == 0 {
             break;
         }
@@ -401,9 +384,9 @@ fn find_tree(data: usize, size: usize, ntdll: usize) -> Option<*mut Tree> {
             }
             let entry = read::<LdrEntry>(node.checked_sub(offset_of!(LdrEntry, base_node))?)?;
             node = if ntdll_entry.base < entry.base {
-                entry.base_node.left
+                unsafe { entry.base_node.Anonymous1.Anonymous.Left }
             } else {
-                entry.base_node.right
+                unsafe { entry.base_node.Anonymous1.Anonymous.Right }
             } as usize;
         }
         if !matched || found.is_some() {
@@ -417,7 +400,7 @@ fn valid_hash(table: usize, load_head: usize, hash: HashName) -> Option<()> {
     for bucket in 0..32 {
         let head = table + bucket * size_of::<List>();
         let sentinel = read::<List>(head)?;
-        let mut link = sentinel.next as usize;
+        let mut link = sentinel.Flink as usize;
         let mut previous = head;
         let mut count = 0;
         while link != head {
@@ -427,16 +410,16 @@ fn valid_hash(table: usize, load_head: usize, hash: HashName) -> Option<()> {
             }
             let entry_address = link.checked_sub(offset_of!(LdrEntry, hash))?;
             let entry = read::<LdrEntry>(entry_address)?;
-            if entry.hash.previous as usize != previous
+            if entry.hash.Blink as usize != previous
                 || find_entry(load_head, entry.base)? != entry_address
                 || name_hash(hash, entry.name)? as usize & 31 != bucket
             {
                 return None;
             }
             previous = link;
-            link = entry.hash.next as usize;
+            link = entry.hash.Flink as usize;
         }
-        if sentinel.previous as usize != previous {
+        if sentinel.Blink as usize != previous {
             return None;
         }
     }
@@ -444,16 +427,16 @@ fn valid_hash(table: usize, load_head: usize, hash: HashName) -> Option<()> {
 }
 fn find_hash(data: usize, size: usize, ldr: usize, hash: HashName) -> Option<*mut List> {
     let init_head = ldr + 0x30;
-    let mut link = read::<List>(init_head)?.next as usize;
+    let mut link = read::<List>(init_head)?.Flink as usize;
     for _ in 0..4096 {
         if link == init_head {
             break;
         }
         let entry_address = link.checked_sub(offset_of!(LdrEntry, init))?;
         let entry = read::<LdrEntry>(entry_address)?;
-        let bucket = entry.hash.next as usize;
+        let bucket = entry.hash.Flink as usize;
         if inside(bucket, data, size, size_of::<List>())
-            && read::<List>(bucket)?.next as usize == entry_address + offset_of!(LdrEntry, hash)
+            && read::<List>(bucket)?.Flink as usize == entry_address + offset_of!(LdrEntry, hash)
         {
             let value = name_hash(hash, entry.name)? as usize;
             let table = bucket.checked_sub((value & 31) * size_of::<List>())?;
@@ -463,7 +446,7 @@ fn find_hash(data: usize, size: usize, ldr: usize, hash: HashName) -> Option<*mu
                 return Some(table as _);
             }
         }
-        link = entry.init.next as usize;
+        link = entry.init.Flink as usize;
     }
     None
 }
@@ -496,7 +479,7 @@ fn find_images(base: usize, nt_address: usize, nt: &IMAGE_NT_HEADERS) -> Option<
         if &section.Name != b".mrdata\0" {
             continue;
         }
-        let size = unsafe { *section.Misc.VirtualSize() } as usize;
+        let size = unsafe { section.Misc.VirtualSize } as usize;
         if size < size_of::<ImageTable>() {
             continue;
         }
@@ -662,7 +645,7 @@ fn find_image_lock(
                             && inside(
                                 lock,
                                 *start,
-                                *section.Misc.VirtualSize() as usize,
+                                section.Misc.VirtualSize as usize,
                                 size_of::<SRWLOCK>(),
                             )
                     });
@@ -724,12 +707,12 @@ impl Registration {
             (*self.ddag.get()).count = 1;
             (*self.ddag.get()).state = 9;
             (*self.ddag.get()).modules = List {
-                next: ptr::addr_of_mut!((*entry).node_module),
-                previous: ptr::addr_of_mut!((*entry).node_module),
+                Flink: ptr::addr_of_mut!((*entry).node_module),
+                Blink: ptr::addr_of_mut!((*entry).node_module),
             };
             (*entry).node_module = List {
-                next: ptr::addr_of_mut!((*self.ddag.get()).modules),
-                previous: ptr::addr_of_mut!((*self.ddag.get()).modules),
+                Flink: ptr::addr_of_mut!((*self.ddag.get()).modules),
+                Blink: ptr::addr_of_mut!((*self.ddag.get()).modules),
             };
             (*entry).ddag = self.ddag.get();
         }
@@ -917,7 +900,7 @@ pub(crate) unsafe fn register(
                 &section.Name == b".data\0\0\0" && section.Characteristics & 0x80000000 != 0
             })
             .ok_or(ERROR_NOT_SUPPORTED)?;
-        let size = *section.Misc.VirtualSize() as usize;
+        let size = section.Misc.VirtualSize as usize;
         let tree = find_tree(*data, size, live_entry).ok_or(ERROR_NOT_SUPPORTED)?;
         let hash_table = find_hash(*data, size, ldr, hash).ok_or(ERROR_NOT_SUPPORTED)?;
         let images = find_images(ntdll as usize, nt_address, &native).ok_or(ERROR_NOT_SUPPORTED)?;
@@ -962,14 +945,14 @@ pub(crate) unsafe fn register(
         };
         (*entry).image_size = (*nt).OptionalHeader.SizeOfImage;
         (*entry).full_name = Unicode {
-            buffer: registration.full_name.as_ptr().cast_mut(),
-            length: ((registration.full_name.len() - 1) * 2) as u16,
-            capacity: (registration.full_name.len() * 2) as u16,
+            Buffer: registration.full_name.as_ptr().cast_mut(),
+            Length: ((registration.full_name.len() - 1) * 2) as u16,
+            MaximumLength: (registration.full_name.len() * 2) as u16,
         };
         (*entry).name = Unicode {
-            buffer: registration.name.as_ptr().cast_mut(),
-            length: ((registration.name.len() - 1) * 2) as u16,
-            capacity: (registration.name.len() * 2) as u16,
+            Buffer: registration.name.as_ptr().cast_mut(),
+            Length: ((registration.name.len() - 1) * 2) as u16,
+            MaximumLength: (registration.name.len() * 2) as u16,
         };
         (*entry).flags = 0x4 | 0x40 | 0x80 | 0x4000 | 0x40000;
         (*entry).load_count = 1;
@@ -992,7 +975,11 @@ pub(crate) unsafe fn register(
                 .cast::<LdrEntry>();
             parent = node;
             right = base as usize > (*current).base;
-            node = if right { (*node).right } else { (*node).left };
+            node = if right {
+                (*node).Anonymous1.Anonymous.Right
+            } else {
+                (*node).Anonymous1.Anonymous.Left
+            };
         }
         insert(
             tree,
@@ -1050,11 +1037,11 @@ mod tests {
         });
         unsafe {
             registration.initialize_ddag();
-            let native_link = (*registration.ddag.get()).modules.next;
+            let native_link = (*registration.ddag.get()).modules.Flink;
             registration.initialized();
             registration.initialized();
             assert_eq!(
-                (*native_link).next,
+                (*native_link).Flink,
                 ptr::addr_of_mut!((*registration.ddag.get()).modules)
             );
             assert_ne!((*registration.entry.get()).flags & 0x80000, 0);
@@ -1065,19 +1052,19 @@ mod tests {
     #[test]
     fn intrusive_lists_preserve_links_through_append_and_removal() {
         let mut head = List {
-            next: null_mut(),
-            previous: null_mut(),
+            Flink: null_mut(),
+            Blink: null_mut(),
         };
         let sentinel = ptr::from_mut(&mut head);
         unsafe {
             sentinel.write(List {
-                next: sentinel,
-                previous: sentinel,
+                Flink: sentinel,
+                Blink: sentinel,
             });
         }
         let mut first = List {
-            next: null_mut(),
-            previous: null_mut(),
+            Flink: null_mut(),
+            Blink: null_mut(),
         };
         let mut second = first;
         let first_ptr = ptr::from_mut(&mut first);
@@ -1085,16 +1072,16 @@ mod tests {
         unsafe {
             append(sentinel, first_ptr);
             append(sentinel, second_ptr);
-            assert_eq!((*sentinel).next, first_ptr);
-            assert_eq!((*sentinel).previous, second_ptr);
-            assert_eq!((*first_ptr).next, second_ptr);
-            assert_eq!((*second_ptr).previous, first_ptr);
+            assert_eq!((*sentinel).Flink, first_ptr);
+            assert_eq!((*sentinel).Blink, second_ptr);
+            assert_eq!((*first_ptr).Flink, second_ptr);
+            assert_eq!((*second_ptr).Blink, first_ptr);
             remove(first_ptr);
-            assert_eq!((*sentinel).next, second_ptr);
-            assert_eq!((*second_ptr).previous, sentinel);
+            assert_eq!((*sentinel).Flink, second_ptr);
+            assert_eq!((*second_ptr).Blink, sentinel);
             remove(second_ptr);
-            assert_eq!((*sentinel).next, sentinel);
-            assert_eq!((*sentinel).previous, sentinel);
+            assert_eq!((*sentinel).Flink, sentinel);
+            assert_eq!((*sentinel).Blink, sentinel);
         }
     }
 

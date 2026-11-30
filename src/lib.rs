@@ -9,10 +9,8 @@
 Rust implementation of Joachim Bauch's MemoryModule.
 */
 
-use std::ffi::c_void;
-use winapi::shared::basetsd::SIZE_T;
-use winapi::shared::minwindef::{BOOL, DWORD, FARPROC, LPVOID};
-use winapi::shared::ntdef::LPCSTR;
+use std::ffi::{c_char, c_void};
+use windows_sys::core::BOOL;
 
 mod loader;
 #[cfg(all(
@@ -48,8 +46,9 @@ pub type HMEMORYMODULE = *const c_void;
 pub type HMEMORYRSRC = *const c_void;
 pub type HCUSTOMMODULE = *const c_void;
 
-pub type custom_alloc_fn = unsafe fn(LPVOID, SIZE_T, DWORD, DWORD, *mut c_void) -> LPVOID;
-pub type custom_free_fn = unsafe fn(LPVOID, SIZE_T, DWORD, *mut c_void) -> BOOL;
-pub type custom_load_library_fn = unsafe fn(LPCSTR, *mut c_void) -> HCUSTOMMODULE;
-pub type custom_get_proc_address_fn = unsafe fn(HCUSTOMMODULE, LPCSTR, *mut c_void) -> FARPROC;
+pub type custom_alloc_fn = unsafe fn(*mut c_void, usize, u32, u32, *mut c_void) -> *mut c_void;
+pub type custom_free_fn = unsafe fn(*mut c_void, usize, u32, *mut c_void) -> BOOL;
+pub type custom_load_library_fn = unsafe fn(*const c_char, *mut c_void) -> HCUSTOMMODULE;
+pub type custom_get_proc_address_fn =
+    unsafe fn(HCUSTOMMODULE, *const c_char, *mut c_void) -> *mut c_void;
 pub type custom_free_library_fn = unsafe fn(HCUSTOMMODULE, *mut c_void);

@@ -7,10 +7,6 @@ use memory_module::{
     MemoryLoadLibraryEx, MemoryLoadLibraryRegistered, MemoryLoadResource, MemoryLoadString,
     MemoryLoadStringEx, MemorySizeofResource,
 };
-use winapi::shared::{
-    minwindef::{FARPROC, LPVOID},
-    ntdef::LPCSTR,
-};
 
 #[derive(Default)]
 struct CallbackState {
@@ -23,12 +19,12 @@ struct CallbackState {
 }
 
 unsafe fn custom_alloc(
-    address: LPVOID,
+    address: *mut c_void,
     size: usize,
     kind: u32,
     protection: u32,
     data: *mut c_void,
-) -> LPVOID {
+) -> *mut c_void {
     unsafe {
         let state = &mut *data.cast::<CallbackState>();
         if state.fail_commit && kind == 0x1000 {
@@ -42,7 +38,7 @@ unsafe fn custom_alloc(
     }
 }
 
-unsafe fn custom_free(address: LPVOID, size: usize, kind: u32, data: *mut c_void) -> i32 {
+unsafe fn custom_free(address: *mut c_void, size: usize, kind: u32, data: *mut c_void) -> i32 {
     unsafe {
         let state = &mut *data.cast::<CallbackState>();
         if kind == 0x8000 {
@@ -52,7 +48,7 @@ unsafe fn custom_free(address: LPVOID, size: usize, kind: u32, data: *mut c_void
     }
 }
 
-unsafe fn custom_load(name: LPCSTR, data: *mut c_void) -> HCUSTOMMODULE {
+unsafe fn custom_load(name: *const c_char, data: *mut c_void) -> HCUSTOMMODULE {
     unsafe {
         let handle = MemoryDefaultLoadLibrary(name, data);
         if !handle.is_null() {
@@ -62,7 +58,11 @@ unsafe fn custom_load(name: LPCSTR, data: *mut c_void) -> HCUSTOMMODULE {
     }
 }
 
-unsafe fn custom_resolve(module: HCUSTOMMODULE, name: LPCSTR, data: *mut c_void) -> FARPROC {
+unsafe fn custom_resolve(
+    module: HCUSTOMMODULE,
+    name: *const c_char,
+    data: *mut c_void,
+) -> *mut c_void {
     unsafe {
         if (*data.cast::<CallbackState>()).fail_resolve {
             return std::ptr::null_mut();
@@ -77,7 +77,12 @@ unsafe fn custom_unload(module: HCUSTOMMODULE, data: *mut c_void) {
         MemoryDefaultFreeLibrary(module, data);
     }
 }
-use std::{ffi::c_void, fs, os::windows::ffi::OsStrExt, path::Path};
+use std::{
+    ffi::{c_char, c_void},
+    fs,
+    os::windows::ffi::OsStrExt,
+    path::Path,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     BeginUpdateResourceW, EndUpdateResourceW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,

@@ -6,15 +6,16 @@
 #![allow(non_snake_case)]
 
 use crate::{HMEMORYMODULE, MemoryFindResourceEx, MemoryLoadResource, MemorySizeofResource};
-use std::slice;
-use winapi::ctypes::{c_char, c_int};
-use winapi::shared::minwindef::{UINT, WORD};
-use winapi::shared::ntdef::{LPCSTR, LPTSTR};
-use winapi::shared::winerror::{ERROR_NO_UNICODE_TRANSLATION, ERROR_RESOURCE_NAME_NOT_FOUND};
-use winapi::um::errhandlingapi::SetLastError;
+use std::{
+    ffi::{c_char, c_int},
+    slice,
+};
+use windows_sys::Win32::Foundation::{
+    ERROR_NO_UNICODE_TRANSLATION, ERROR_RESOURCE_NAME_NOT_FOUND, SetLastError,
+};
 
-const RT_STRING: LPCSTR = 6 as LPCSTR;
-const STRINGS_PER_BLOCK: UINT = 16;
+const RT_STRING: *const c_char = 6 as *const c_char;
+const STRINGS_PER_BLOCK: u32 = 16;
 
 /// Load a string resource using the current thread's language.
 ///
@@ -23,8 +24,8 @@ const STRINGS_PER_BLOCK: UINT = 16;
 /// capacity is positive, the buffer must be writable for that many bytes.
 pub unsafe fn MemoryLoadString(
     module: HMEMORYMODULE,
-    id: UINT,
-    buffer: LPTSTR,
+    id: u32,
+    buffer: *mut c_char,
     max_size: c_int,
 ) -> c_int {
     unsafe { MemoryLoadStringEx(module, id, buffer, max_size, 0) }
@@ -40,24 +41,25 @@ pub unsafe fn MemoryLoadString(
 /// capacity is positive, the buffer must be writable for that many bytes.
 pub unsafe fn MemoryLoadStringEx(
     module: HMEMORYMODULE,
-    id: UINT,
-    buffer: LPTSTR,
+    id: u32,
+    buffer: *mut c_char,
     max_size: c_int,
-    language: WORD,
+    language: u16,
 ) -> c_int {
     if max_size <= 0 {
         return 0;
     }
 
     let block_id = (id / STRINGS_PER_BLOCK + 1) as usize;
-    if block_id > usize::from(WORD::MAX) {
+    if block_id > usize::from(u16::MAX) {
         unsafe {
             buffer.write(0);
             SetLastError(ERROR_RESOURCE_NAME_NOT_FOUND);
         }
         return 0;
     }
-    let resource = unsafe { MemoryFindResourceEx(module, block_id as LPCSTR, RT_STRING, language) };
+    let resource =
+        unsafe { MemoryFindResourceEx(module, block_id as *const c_char, RT_STRING, language) };
     if resource.is_null() {
         unsafe { buffer.write(0) };
         return 0;

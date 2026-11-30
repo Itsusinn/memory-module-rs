@@ -5,6 +5,9 @@ DLLs/EXEs from memory.
 
 The crate implements PE loading, resource lookup and native module registration
 through a Rust API. Custom callbacks use the Rust calling convention.
+Windows bindings use `windows-sys`. Allocation and symbol pointers use
+`std::ffi::c_void`, and ANSI string pointers use `std::ffi::c_char`.
+Custom callbacks using `winapi`'s opaque pointer types must adopt these types.
 
 ## Validation
 

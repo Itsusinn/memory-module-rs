@@ -6,42 +6,42 @@
 #![allow(non_snake_case)]
 
 use crate::{HMEMORYMODULE, HMEMORYRSRC, loader::Module};
-use std::{cmp::Ordering, ffi::CStr, ptr, slice};
-use winapi::shared::{
-    minwindef::{DWORD, LPVOID, WORD},
-    ntdef::LPCSTR,
-    winerror::*,
+use std::{
+    cmp::Ordering,
+    ffi::{CStr, c_char, c_void},
+    ptr, slice,
 };
-use winapi::um::{
-    errhandlingapi::SetLastError, winnls::GetThreadLocale, winnt::IMAGE_DIRECTORY_ENTRY_RESOURCE,
+use windows_sys::Win32::{
+    Foundation::*, Globalization::GetThreadLocale,
+    System::Diagnostics::Debug::IMAGE_DIRECTORY_ENTRY_RESOURCE,
 };
 
 const FLAG: u32 = 1 << 31; // Named entry or subdirectory, depending on the field.
 const DATA_ENTRY_SIZE: usize = 16;
-type ResourceResult<T> = Result<T, DWORD>;
+type ResourceResult<T> = Result<T, u32>;
 
 unsafe extern "C" {
-    fn mbstowcs(dest: *mut u16, src: LPCSTR, count: usize) -> usize;
+    fn mbstowcs(dest: *mut u16, src: *const c_char, count: usize) -> usize;
     fn towlower(ch: u16) -> u16;
 }
 
 enum Key {
-    Id(WORD),
+    Id(u16),
     Name(Vec<u16>),
 }
 
 impl Key {
-    unsafe fn from_ansi(key: LPCSTR, missing: DWORD) -> ResourceResult<Self> {
-        if let Ok(id) = WORD::try_from(key.addr()) {
+    unsafe fn from_ansi(key: *const c_char, missing: u32) -> ResourceResult<Self> {
+        if let Ok(id) = u16::try_from(key.addr()) {
             return Ok(Self::Id(id));
         }
         let bytes = unsafe { CStr::from_ptr(key) }.to_bytes();
         if bytes.first() == Some(&b'#') {
             let mut end = ptr::null_mut();
-            // Preserve MemoryModule's decimal parsing and conversion to WORD.
+            // Preserve MemoryModule's decimal parsing and conversion to u16.
             let value = unsafe { libc::strtol(key.add(1), &mut end, 10) };
             if unsafe { *end } == 0 {
-                return Ok(Self::Id(value as WORD));
+                return Ok(Self::Id(value as u16));
             }
         }
         let mut wide = Vec::new();
@@ -84,7 +84,7 @@ fn compare_name(tree: &[u8], offset: usize, key: &[u16]) -> ResourceResult<Order
     Ok(key.len().cmp(&len))
 }
 
-fn lookup(tree: &[u8], offset: usize, key: &Key, missing: DWORD) -> ResourceResult<u32> {
+fn lookup(tree: &[u8], offset: usize, key: &Key, missing: u32) -> ResourceResult<u32> {
     let dir = tree.get(offset..).ok_or(ERROR_BAD_EXE_FORMAT)?;
     let named = usize::from(u16::from_le_bytes(field(dir, 12)?));
     let ids = usize::from(u16::from_le_bytes(field(dir, 14)?));
@@ -131,9 +131,9 @@ fn subdirectory(value: u32) -> ResourceResult<usize> {
 
 unsafe fn find(
     module: &Module,
-    name: LPCSTR,
-    typ: LPCSTR,
-    language: WORD,
+    name: *const c_char,
+    typ: *const c_char,
+    language: u16,
 ) -> ResourceResult<HMEMORYRSRC> {
     let (rva, size) = unsafe { module.directory(usize::from(IMAGE_DIRECTORY_ENTRY_RESOURCE)) };
     if size == 0 {
@@ -148,7 +148,7 @@ unsafe fn find(
     let name = unsafe { Key::from_ansi(name, ERROR_RESOURCE_NAME_NOT_FOUND)? };
     let languages = subdirectory(lookup(tree, types, &name, ERROR_RESOURCE_NAME_NOT_FOUND)?)?;
     let language = if language == 0 {
-        unsafe { GetThreadLocale() as WORD }
+        unsafe { GetThreadLocale() as u16 }
     } else {
         language
     };
@@ -175,7 +175,11 @@ unsafe fn find(
 ///
 /// # Safety
 /// The requirements of `MemoryFindResourceEx` apply.
-pub unsafe fn MemoryFindResource(module: HMEMORYMODULE, name: LPCSTR, typ: LPCSTR) -> HMEMORYRSRC {
+pub unsafe fn MemoryFindResource(
+    module: HMEMORYMODULE,
+    name: *const c_char,
+    typ: *const c_char,
+) -> HMEMORYRSRC {
     unsafe { MemoryFindResourceEx(module, name, typ, 0) }
 }
 
@@ -186,9 +190,9 @@ pub unsafe fn MemoryFindResource(module: HMEMORYMODULE, name: LPCSTR, typ: LPCST
 /// key must be a numeric resource ID or a NUL-terminated ANSI string.
 pub unsafe fn MemoryFindResourceEx(
     module: HMEMORYMODULE,
-    name: LPCSTR,
-    typ: LPCSTR,
-    language: WORD,
+    name: *const c_char,
+    typ: *const c_char,
+    language: u16,
 ) -> HMEMORYRSRC {
     match unsafe { find(&*module.cast::<Module>(), name, typ, language) } {
         Ok(resource) => resource,
@@ -203,7 +207,7 @@ pub unsafe fn MemoryFindResourceEx(
 ///
 /// # Safety
 /// A non-null resource must be a handle from a live module.
-pub unsafe fn MemorySizeofResource(_module: HMEMORYMODULE, resource: HMEMORYRSRC) -> DWORD {
+pub unsafe fn MemorySizeofResource(_module: HMEMORYMODULE, resource: HMEMORYRSRC) -> u32 {
     if resource.is_null() {
         return 0;
     }
@@ -214,7 +218,7 @@ pub unsafe fn MemorySizeofResource(_module: HMEMORYMODULE, resource: HMEMORYRSRC
 ///
 /// # Safety
 /// A non-null resource must belong to the given live module.
-pub unsafe fn MemoryLoadResource(module: HMEMORYMODULE, resource: HMEMORYRSRC) -> LPVOID {
+pub unsafe fn MemoryLoadResource(module: HMEMORYMODULE, resource: HMEMORYRSRC) -> *mut c_void {
     if resource.is_null() {
         return ptr::null_mut();
     }
