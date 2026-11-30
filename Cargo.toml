@@ -11,17 +11,26 @@ repository = "https://github.com/Itsusinn/memory-module-rs.git"
 keywords = ["windows"]
 
 [features]
-module-registration = []
+module-registration = ["dep:iced-x86", "dep:yaxpeax-arm", "dep:yaxpeax-arch"]
 
 [dependencies]
 libc = "0.2.191"
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe"] }
+
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"], optional = true }
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+yaxpeax-arm = { version = "0.5.0", default-features = false, features = ["non-exhaustive-enums"], optional = true }
+yaxpeax-arch = { version = "0.3.3", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Diagnostics_Debug", "Win32_System_Threading", "Win32_System_Kernel", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+yaxpeax-arm = { version = "0.5.0", default-features = false, features = ["non-exhaustive-enums"] }
+yaxpeax-arch = { version = "0.3.3", default-features = false }
 windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader", "Win32_Foundation"] }
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"
-targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+targets = ["x86_64-pc-windows-msvc", "i686-pc-windows-msvc", "aarch64-pc-windows-msvc"]

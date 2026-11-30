@@ -6,6 +6,10 @@
 #![allow(non_snake_case)]
 
 use crate::*;
+use object::{
+    endian::LittleEndian as LE,
+    read::pe::{ImageNtHeaders, NativePeFile},
+};
 use std::{
     ffi::CStr,
     mem::{size_of, zeroed},
@@ -33,10 +37,7 @@ use windows_sys::Win32::{
         LibraryLoader::{GetProcAddress, LoadLibraryA},
         Memory::*,
         SystemInformation::{GetNativeSystemInfo, SYSTEM_INFO},
-        SystemServices::{
-            IMAGE_BASE_RELOCATION, IMAGE_DOS_HEADER, IMAGE_EXPORT_DIRECTORY,
-            IMAGE_IMPORT_DESCRIPTOR,
-        },
+        SystemServices::{IMAGE_BASE_RELOCATION, IMAGE_EXPORT_DIRECTORY, IMAGE_IMPORT_DESCRIPTOR},
     },
 };
 
@@ -338,13 +339,16 @@ impl Module {
     }
 }
 
-unsafe fn read_file<T: Copy>(data: &[u8], offset: usize) -> LoadResult<T> {
-    unsafe {
-        if offset > data.len() || size_of::<T>() > data.len() - offset {
-            return Err(ERROR_INVALID_DATA);
-        }
-        Ok(data.as_ptr().add(offset).cast::<T>().read_unaligned())
+fn parse_file(data: &[u8]) -> LoadResult<NativePeFile<'_>> {
+    let image = NativePeFile::parse(data).map_err(|_| ERROR_BAD_EXE_FORMAT)?;
+    let header = image.nt_headers().file_header();
+    if header.machine.get(LE) != object::pe::Machine(machine())
+        || header.size_of_optional_header.get(LE) as usize != size_of::<IMAGE_OPTIONAL_HEADER>()
+        || header.number_of_sections.get(LE) == 0
+    {
+        return Err(ERROR_BAD_EXE_FORMAT);
     }
+    Ok(image)
 }
 
 struct Callbacks {
@@ -388,28 +392,38 @@ unsafe fn load(
             return Err(ERROR_INVALID_DATA);
         }
         let file = slice::from_raw_parts(data.cast::<u8>(), size);
-        let dos: IMAGE_DOS_HEADER = read_file(file, 0)?;
-        if dos.e_magic != 0x5a4d || dos.e_lfanew < 0 {
-            return Err(ERROR_BAD_EXE_FORMAT);
-        }
-        let offset = dos.e_lfanew as usize;
-        let nt: IMAGE_NT_HEADERS = read_file(file, offset)?;
-        if nt.Signature != 0x4550
-            || nt.FileHeader.Machine != machine()
-            || nt.FileHeader.SizeOfOptionalHeader as usize != size_of::<IMAGE_OPTIONAL_HEADER>()
-            || nt.FileHeader.NumberOfSections == 0
-            || !nt.OptionalHeader.SectionAlignment.is_power_of_two()
-        {
+        let image = parse_file(file)?;
+        let offset = image.dos_header().nt_headers_offset() as usize;
+        // The object parser validates the file layout. The native SDK headers
+        // contain integer fields and unions, and are copied only after checking
+        // the complete native structure's byte range.
+        let native = file
+            .get(
+                offset
+                    ..offset
+                        .checked_add(size_of::<IMAGE_NT_HEADERS>())
+                        .ok_or(ERROR_INVALID_DATA)?,
+            )
+            .ok_or(ERROR_INVALID_DATA)?;
+        let nt = native.as_ptr().cast::<IMAGE_NT_HEADERS>().read_unaligned();
+        if !nt.OptionalHeader.SectionAlignment.is_power_of_two() {
             return Err(ERROR_BAD_EXE_FORMAT);
         }
         let section_offset = offset + size_of::<IMAGE_NT_HEADERS>();
-        let mut sections = Vec::new();
-        for index in 0..nt.FileHeader.NumberOfSections as usize {
-            sections.push(read_file::<IMAGE_SECTION_HEADER>(
-                file,
-                section_offset + index * size_of::<IMAGE_SECTION_HEADER>(),
-            )?);
+        const {
+            assert!(
+                size_of::<IMAGE_SECTION_HEADER>() == size_of::<object::pe::ImageSectionHeader>()
+            );
         }
+        let sections: Vec<_> = image
+            .section_table()
+            .iter()
+            .map(|section| {
+                ptr::from_ref(section)
+                    .cast::<IMAGE_SECTION_HEADER>()
+                    .read_unaligned()
+            })
+            .collect();
         let mut info: SYSTEM_INFO = zeroed();
         GetNativeSystemInfo(&mut info);
         let page = info.dwPageSize as usize;
@@ -813,17 +827,33 @@ mod tests {
     }
 
     #[test]
-    fn file_reads_accept_unaligned_data_and_reject_truncation() {
-        let bytes = [0, 0x12, 0x34, 0x56, 0x78];
-        assert_eq!(unsafe { read_file::<u32>(&bytes, 1) }, Ok(0x78563412));
-        assert_eq!(
-            unsafe { read_file::<u32>(&bytes, 2) },
-            Err(ERROR_INVALID_DATA)
-        );
-        assert_eq!(
-            unsafe { read_file::<u32>(&bytes, usize::MAX) },
-            Err(ERROR_INVALID_DATA)
-        );
+    fn pe_headers_validate_architecture_alignment_and_truncation() {
+        let mut bytes = vec![0u8; 513];
+        let image = &mut bytes[1..];
+        image[..2].copy_from_slice(b"MZ");
+        image[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
+        image[64..68].copy_from_slice(b"PE\0\0");
+        image[68..70].copy_from_slice(&machine().to_le_bytes());
+        image[70..72].copy_from_slice(&1u16.to_le_bytes());
+        image[84..86].copy_from_slice(&(size_of::<IMAGE_OPTIONAL_HEADER>() as u16).to_le_bytes());
+        let magic = if cfg!(target_pointer_width = "64") {
+            0x20bu16
+        } else {
+            0x10b
+        };
+        image[88..90].copy_from_slice(&magic.to_le_bytes());
+        let directories = if cfg!(target_pointer_width = "64") {
+            196
+        } else {
+            180
+        };
+        image[directories..directories + 4].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(parse_file(image).unwrap().section_table().len(), 1);
+        let minimum = 64 + size_of::<IMAGE_NT_HEADERS>() + size_of::<IMAGE_SECTION_HEADER>();
+        assert!(parse_file(&image[..minimum - 1]).is_err());
+        image[68..70].copy_from_slice(&0xffffu16.to_le_bytes());
+        assert!(parse_file(image).is_err());
+        assert!(parse_file(&[]).is_err());
     }
 
     #[test]

@@ -1,19 +1,24 @@
 // Adapted from MemoryModulePP, commit 588b48ebc728bb24438d2db71cf2747454593bdb.
 // See LICENSE-MIT for the original MIT license.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use iced_x86::{Decoder, DecoderError, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use std::{
     cell::{Cell, UnsafeCell},
     mem::{MaybeUninit, offset_of, size_of, zeroed},
     ptr::{self, null_mut},
 };
 use windows_sys::Win32::Foundation::UNICODE_STRING as Unicode;
+#[cfg(target_pointer_width = "32")]
+use windows_sys::Win32::System::Diagnostics::Debug::IMAGE_NT_HEADERS32 as IMAGE_NT_HEADERS;
+#[cfg(target_pointer_width = "64")]
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    IMAGE_NT_HEADERS64 as IMAGE_NT_HEADERS, RtlLookupFunctionEntry,
+};
 use windows_sys::Win32::{
     Foundation::*,
     Storage::FileSystem::GetFullPathNameW,
     System::{
-        Diagnostics::Debug::{
-            IMAGE_NT_HEADERS64 as IMAGE_NT_HEADERS, IMAGE_SECTION_HEADER, ReadProcessMemory,
-            RtlLookupFunctionEntry,
-        },
+        Diagnostics::Debug::{IMAGE_SECTION_HEADER, ReadProcessMemory},
         Kernel::{LIST_ENTRY as List, RTL_BALANCED_NODE as Node},
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
         Memory::{PAGE_READWRITE, VirtualProtect},
@@ -24,9 +29,6 @@ use windows_sys::Win32::{
 
 #[cfg(any(target_arch = "aarch64", test))]
 mod arm64;
-
-#[cfg(target_arch = "x86_64")]
-use std::convert::TryInto;
 
 #[cfg(target_arch = "aarch64")]
 fn function_span(base: usize, size: usize, code: usize, limit: usize) -> Option<usize> {
@@ -217,16 +219,83 @@ type RemoveNode = unsafe extern "system" fn(*mut Tree, *mut Node);
 type HashName = unsafe extern "system" fn(*const Unicode, u8, u32, *mut u32) -> i32;
 
 const _: () = {
-    assert!(offset_of!(LdrEntry, base) == 0x30);
-    assert!(offset_of!(LdrEntry, hash) == 0x70);
-    assert!(offset_of!(LdrEntry, ddag) == 0x98);
-    assert!(offset_of!(LdrEntry, base_node) == 0xc8);
-    assert!(offset_of!(LdrEntry, name_hash) == 0x108);
-    assert!(offset_of!(LdrEntry, references) == 0x114);
-    assert!(offset_of!(LdrEntry, checksum) == 0x120);
-    assert!(offset_of!(Ddag, state) == 0x38);
-    assert!(size_of::<ImageEntry>() == 24);
+    assert!(
+        offset_of!(LdrEntry, base)
+            == if cfg!(target_pointer_width = "64") {
+                0x30
+            } else {
+                0x18
+            }
+    );
+    assert!(
+        offset_of!(LdrEntry, hash)
+            == if cfg!(target_pointer_width = "64") {
+                0x70
+            } else {
+                0x3c
+            }
+    );
+    assert!(
+        offset_of!(LdrEntry, ddag)
+            == if cfg!(target_pointer_width = "64") {
+                0x98
+            } else {
+                0x50
+            }
+    );
+    assert!(
+        offset_of!(LdrEntry, base_node)
+            == if cfg!(target_pointer_width = "64") {
+                0xc8
+            } else {
+                0x68
+            }
+    );
+    assert!(
+        offset_of!(LdrEntry, name_hash)
+            == if cfg!(target_pointer_width = "64") {
+                0x108
+            } else {
+                0x90
+            }
+    );
+    assert!(
+        offset_of!(LdrEntry, references)
+            == if cfg!(target_pointer_width = "64") {
+                0x114
+            } else {
+                0x9c
+            }
+    );
+    assert!(
+        offset_of!(LdrEntry, checksum)
+            == if cfg!(target_pointer_width = "64") {
+                0x120
+            } else {
+                0xa8
+            }
+    );
+    assert!(
+        offset_of!(Ddag, state)
+            == if cfg!(target_pointer_width = "64") {
+                0x38
+            } else {
+                0x20
+            }
+    );
+    assert!(
+        size_of::<ImageEntry>()
+            == if cfg!(target_pointer_width = "64") {
+                24
+            } else {
+                16
+            }
+    );
 };
+
+fn load_head(ldr: usize) -> usize {
+    ldr + 8 + size_of::<usize>()
+}
 
 pub(crate) struct Registration {
     entry: UnsafeCell<LdrEntry>,
@@ -367,7 +436,7 @@ fn find_tree(data: usize, size: usize, ntdll: usize) -> Option<*mut Tree> {
         minimum = next;
     }
     let mut found = None;
-    for offset in (0..size.saturating_sub(size_of::<Tree>()) + 1).step_by(8) {
+    for offset in (0..size.saturating_sub(size_of::<Tree>()) + 1).step_by(size_of::<usize>()) {
         let candidate = read::<Tree>(data + offset)?;
         if candidate.root as usize != root || candidate.minimum as usize != minimum {
             continue;
@@ -426,7 +495,7 @@ fn valid_hash(table: usize, load_head: usize, hash: HashName) -> Option<()> {
     Some(())
 }
 fn find_hash(data: usize, size: usize, ldr: usize, hash: HashName) -> Option<*mut List> {
-    let init_head = ldr + 0x30;
+    let init_head = load_head(ldr) + 2 * size_of::<List>();
     let mut link = read::<List>(init_head)?.Flink as usize;
     for _ in 0..4096 {
         if link == init_head {
@@ -441,7 +510,7 @@ fn find_hash(data: usize, size: usize, ldr: usize, hash: HashName) -> Option<*mu
             let value = name_hash(hash, entry.name)? as usize;
             let table = bucket.checked_sub((value & 31) * size_of::<List>())?;
             if inside(table, data, size, 32 * size_of::<List>())
-                && valid_hash(table, ldr + 0x10, hash).is_some()
+                && valid_hash(table, load_head(ldr), hash).is_some()
             {
                 return Some(table as _);
             }
@@ -472,18 +541,79 @@ fn sections(
     }
     Some(result)
 }
+fn image_entry(base: usize, nt: &IMAGE_NT_HEADERS) -> Option<ImageEntry> {
+    #[cfg(target_arch = "x86")]
+    let (exceptions, exception_size) = {
+        use windows_sys::Win32::System::Diagnostics::Debug::EncodeSystemPointer;
+        let mut table = 0usize;
+        let mut count = 0u32;
+        if nt.OptionalHeader.DllCharacteristics & 0x400 != 0 {
+            table = usize::MAX;
+            count = u32::MAX;
+        } else {
+            let config = nt.OptionalHeader.DataDirectory[10].VirtualAddress as usize;
+            if config != 0 {
+                let size = nt.OptionalHeader.SizeOfImage as usize;
+                let address = base.checked_add(config)?;
+                if !inside(address, base, size, 4) {
+                    return None;
+                }
+                if read::<u32>(address)? >= 72 {
+                    if !inside(address, base, size, 72) {
+                        return None;
+                    }
+                    table = read::<u32>(address + 64)? as usize;
+                    count = read::<u32>(address + 68)?;
+                    if (table != 0 || count != 0)
+                        && !inside(table, base, size, (count as usize).checked_mul(4)?)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        (unsafe { EncodeSystemPointer(table as _) } as usize, count)
+    };
+    #[cfg(not(target_arch = "x86"))]
+    let (exceptions, exception_size) = {
+        let directory = nt.OptionalHeader.DataDirectory[3];
+        (
+            base.checked_add(directory.VirtualAddress as usize)?,
+            directory.Size,
+        )
+    };
+    Some(ImageEntry {
+        exceptions,
+        base,
+        image_size: nt.OptionalHeader.SizeOfImage,
+        exception_size,
+    })
+}
+
 fn find_images(base: usize, nt_address: usize, nt: &IMAGE_NT_HEADERS) -> Option<*mut ImageTable> {
-    let exceptions = &nt.OptionalHeader.DataDirectory[3];
+    let expected = image_entry(base, nt)?;
+    // The reserved ntdll entry keeps its SEH pointer decoded. Other x86
+    // entries use the system pointer encoding.
+    #[cfg(target_arch = "x86")]
+    let expected = ImageEntry {
+        exceptions: unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::DecodeSystemPointer(
+                expected.exceptions as _,
+            )
+        } as usize,
+        ..expected
+    };
     let mut found = None;
     for (section, address) in sections(base, nt_address, nt)? {
         if &section.Name != b".mrdata\0" {
             continue;
         }
         let size = unsafe { section.Misc.VirtualSize } as usize;
+
         if size < size_of::<ImageTable>() {
             continue;
         }
-        for offset in (0..=size - size_of::<ImageTable>()).step_by(8) {
+        for offset in (0..=size - size_of::<ImageTable>()).step_by(size_of::<usize>()) {
             let candidate_address = address + offset;
             let head = read::<[u32; 4]>(candidate_address)?;
             if head[1] != 512 || head[0] == 0 || head[0] >= 512 || head[3] != 0 {
@@ -493,8 +623,8 @@ fn find_images(base: usize, nt_address: usize, nt: &IMAGE_NT_HEADERS) -> Option<
             let first = table.entries[0];
             if first.base != base
                 || first.image_size != nt.OptionalHeader.SizeOfImage
-                || first.exceptions != base + exceptions.VirtualAddress as usize
-                || first.exception_size != exceptions.Size
+                || first.exceptions != expected.exceptions
+                || first.exception_size != expected.exception_size
             {
                 continue;
             }
@@ -573,129 +703,247 @@ fn function_span(base: usize, size: usize, code: usize, limit: usize) -> Option<
         Some((base + end).checked_sub(code)?.min(limit))
     }
 }
-#[cfg(target_arch = "x86_64")]
-fn relative(code: &[u8], base: usize, displacement: usize, end: usize) -> Option<usize> {
-    let bytes: [u8; 4] = code.get(displacement..displacement + 4)?.try_into().ok()?;
-    Some((base + end).wrapping_add_signed(i32::from_le_bytes(bytes) as isize))
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn code_bytes(address: usize, length: usize) -> Option<Vec<u8>> {
+    let mut bytes = vec![0u8; length];
+    let mut count = 0;
+    let result = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as _,
+            bytes.as_mut_ptr().cast(),
+            length,
+            &mut count,
+        )
+    };
+    (result != 0 && count == length).then_some(bytes)
 }
-#[cfg(target_arch = "x86_64")]
+
+#[cfg(target_arch = "x86")]
+fn function_span(base: usize, size: usize, address: usize, limit: usize) -> Option<usize> {
+    if !inside(address, base, size, 1) {
+        return None;
+    }
+    let code = code_bytes(address, limit.min(base + size - address))?;
+    for instruction in Decoder::with_ip(32, &code, address as u64, DecoderOptions::NONE) {
+        if instruction.is_invalid() {
+            return None;
+        }
+        if instruction.mnemonic() == Mnemonic::Ret {
+            return Some(instruction.next_ip() as usize - address);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn instructions(address: usize, length: usize) -> Option<Vec<Instruction>> {
+    let bytes = code_bytes(address, length)?;
+    let mut decoder = Decoder::with_ip(usize::BITS, &bytes, address as u64, DecoderOptions::NONE);
+    let mut code = Vec::new();
+    while decoder.can_decode() {
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            return (decoder.last_error() == DecoderError::NoMoreBytes).then_some(code);
+        }
+        code.push(instruction);
+    }
+    Some(code)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn memory_address(instruction: &Instruction) -> Option<usize> {
+    if instruction.op0_kind() != OpKind::Memory && instruction.op1_kind() != OpKind::Memory {
+        return None;
+    }
+    if instruction.is_ip_rel_memory_operand() {
+        Some(instruction.ip_rel_memory_address() as usize)
+    } else if instruction.memory_base() == Register::None
+        && instruction.memory_index() == Register::None
+    {
+        Some(instruction.memory_displacement64() as usize)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn lock_memory(code: &[Instruction], index: usize) -> Option<usize> {
+    let memory = &code[index];
+    if let Some(address) = memory_address(memory) {
+        return Some(address);
+    }
+    let register = memory.memory_base();
+    if register == Register::None || memory.memory_index() != Register::None {
+        return None;
+    }
+    // Some x86 builds release the shared lock through [reg] after loading its
+    // absolute address. Only follow a short, straight-line initialization.
+    for instruction in code[..index].iter().rev().take(8) {
+        if instruction.op0_kind() == OpKind::Register && instruction.op0_register() == register {
+            let address = match (instruction.mnemonic(), instruction.op1_kind()) {
+                (Mnemonic::Mov, OpKind::Immediate32) => instruction.immediate32() as usize,
+                (Mnemonic::Mov, OpKind::Immediate64) => instruction.immediate64() as usize,
+                (Mnemonic::Lea, OpKind::Memory) => memory_address(instruction)?,
+                _ => return None,
+            };
+            return Some(address.wrapping_add(memory.memory_displacement64() as usize));
+        }
+        if !matches!(
+            instruction.mnemonic(),
+            Mnemonic::Mov
+                | Mnemonic::Lea
+                | Mnemonic::Nop
+                | Mnemonic::Xor
+                | Mnemonic::Test
+                | Mnemonic::Cmp
+        ) {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn call_target(instruction: &Instruction) -> Option<usize> {
+    (instruction.mnemonic() == Mnemonic::Call
+        && matches!(
+            instruction.op0_kind(),
+            OpKind::NearBranch32 | OpKind::NearBranch64
+        ))
+    .then(|| instruction.near_branch_target() as usize)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn lock_argument(code: &[Instruction], call: usize) -> Option<usize> {
+    #[cfg(target_arch = "x86")]
+    {
+        let push = code.get(call.checked_sub(1)?)?;
+        (push.mnemonic() == Mnemonic::Push && push.op0_kind() == OpKind::Immediate32)
+            .then(|| push.immediate32() as usize)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        code[..call]
+            .iter()
+            .rev()
+            .take_while(|instruction| {
+                code[call].ip() - instruction.ip() <= 32 && instruction.mnemonic() != Mnemonic::Call
+            })
+            .find(|instruction| instruction.op0_register() == Register::RCX)
+            .filter(|instruction| instruction.mnemonic() == Mnemonic::Lea)
+            .and_then(memory_address)
+    }
+}
+
+#[cfg(target_arch = "x86")]
+fn called_lock(
+    base: usize,
+    size: usize,
+    instruction: &Instruction,
+    function: usize,
+) -> Option<usize> {
+    let target = call_target(instruction).filter(|&address| inside(address, base, size, 1))?;
+    let code =
+        function_span(base, size, target, 64).and_then(|length| instructions(target, length))?;
+    let call = code
+        .iter()
+        .position(|instruction| call_target(instruction) == Some(function))?;
+    lock_argument(&code, call)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn find_image_lock(
     base: usize,
     nt_address: usize,
     nt: &IMAGE_NT_HEADERS,
     table: *mut ImageTable,
 ) -> Option<*mut SRWLOCK> {
-    unsafe {
-        let wrapper = GetProcAddress(base as _, c"RtlPcToFileHeader".as_ptr().cast())? as usize;
-        let shared =
-            GetProcAddress(base as _, c"RtlAcquireSRWLockShared".as_ptr().cast())? as usize;
-        let size = nt.OptionalHeader.SizeOfImage as usize;
-        let wrapper_length = function_span(base, size, wrapper, 256)?;
-        let mut found = None;
-        for i in 0..wrapper_length.saturating_sub(4) {
-            if read::<u8>(wrapper + i)? != 0xe8 {
-                continue;
+    let export =
+        |name| unsafe { GetProcAddress(base as _, name).map(|function| function as usize) };
+    let wrapper = export(c"RtlPcToFileHeader".as_ptr().cast())?;
+    let shared = export(c"RtlAcquireSRWLockShared".as_ptr().cast())?;
+    let release = export(c"RtlReleaseSRWLockShared".as_ptr().cast())?;
+    let size = nt.OptionalHeader.SizeOfImage as usize;
+    let sections = sections(base, nt_address, nt)?;
+    let valid_lock = |address: usize| {
+        address.is_multiple_of(size_of::<SRWLOCK>())
+            && !inside(address, table as usize, size_of::<ImageTable>(), 1)
+            && sections.iter().any(|(section, start)| {
+                &section.Name == b".data\0\0\0"
+                    && section.Characteristics & 0x80000000 != 0
+                    && inside(
+                        address,
+                        *start,
+                        unsafe { section.Misc.VirtualSize } as usize,
+                        size_of::<SRWLOCK>(),
+                    )
+            })
+    };
+    let length = function_span(base, size, wrapper, 256)?;
+
+    let wrapper_code = instructions(wrapper, length)?;
+    let mut found = None;
+    for target in wrapper_code.iter().filter_map(call_target) {
+        if !inside(target, base, size, 1) {
+            continue;
+        }
+
+        let Some(length) = function_span(base, size, target, 1024) else {
+            continue;
+        };
+        let Some(code) = instructions(target, length) else {
+            continue;
+        };
+        let Some(reference) = code.iter().position(|instruction| {
+            memory_address(instruction)
+                .is_some_and(|address| inside(address, table as usize, size_of::<ImageTable>(), 1))
+        }) else {
+            continue;
+        };
+
+        for (index, instruction) in code[..reference].iter().enumerate() {
+            let inline =
+                instruction.mnemonic() == Mnemonic::Cmpxchg && instruction.has_lock_prefix();
+            let mut candidate = if inline {
+                lock_memory(&code, index)
+            } else {
+                None
+            };
+            if call_target(instruction) == Some(shared) {
+                candidate = lock_argument(&code, index);
             }
-            let target =
-                (wrapper + i + 5).wrapping_add_signed(read::<i32>(wrapper + i + 1)? as isize);
-            if !inside(target, base, size, 512) {
-                continue;
-            }
-            let length = function_span(base, size, target, 1024)?;
-            let mut code = vec![0u8; length];
-            let mut copied = 0;
-            if ReadProcessMemory(
-                GetCurrentProcess(),
-                target as _,
-                code.as_mut_ptr().cast(),
-                length,
-                &mut copied,
-            ) == 0
+            #[cfg(target_arch = "x86")]
             {
-                continue;
+                candidate = candidate.or_else(|| called_lock(base, size, instruction, shared));
             }
-            let reference = (0..length.saturating_sub(6)).find(|&j| {
-                code[j] & 0xf8 == 0x48
-                    && code[j + 2] & 0xc7 == 5
-                    && (code[j + 1] == 0x8b || code[j + 1] == 0x8d)
-                    && relative(&code, target, j + 3, j + 7).is_some_and(|address| {
-                        inside(address, table as usize, size_of::<ImageTable>(), 1)
-                    })
-            });
-            let Some(reference) = reference.filter(|&value| value != 0) else {
+
+            let Some(lock) = candidate.filter(|&address| valid_lock(address)) else {
                 continue;
             };
-            for j in 0..reference.saturating_sub(8) {
-                let is_cmpxchg = |k: usize| {
-                    code[k] == 0xf0
-                        && code[k + 1] & 0xf8 == 0x48
-                        && code[k + 2] == 0x0f
-                        && code[k + 3] == 0xb1
-                        && code[k + 4] & 0xc7 == 5
-                };
-                if !is_cmpxchg(j) {
-                    continue;
-                }
-                let lock = relative(&code, target, j + 5, j + 9)?;
-                let writable = sections(base, nt_address, nt)?
-                    .iter()
-                    .any(|(section, start)| {
-                        &section.Name == b".data\0\0\0"
-                            && section.Characteristics & 0x80000000 != 0
-                            && inside(
-                                lock,
-                                *start,
-                                section.Misc.VirtualSize as usize,
-                                size_of::<SRWLOCK>(),
-                            )
-                    });
-                if lock & 7 != 0 || !writable {
-                    continue;
-                }
-                if (reference..length.saturating_sub(8))
-                    .any(|k| is_cmpxchg(k) && relative(&code, target, k + 5, k + 9) == Some(lock))
+            let mut released = false;
+            for (offset, instruction) in code[reference + 1..].iter().enumerate() {
+                let index = reference + 1 + offset;
+                released |= instruction.mnemonic() == Mnemonic::Cmpxchg
+                    && instruction.has_lock_prefix()
+                    && lock_memory(&code, index) == Some(lock);
+                released |= call_target(instruction) == Some(release)
+                    && lock_argument(&code, index) == Some(lock);
+                #[cfg(target_arch = "x86")]
                 {
-                    if found.is_some() && found != Some(lock) {
-                        return None;
-                    }
-                    found = Some(lock);
+                    released |= called_lock(base, size, instruction, release) == Some(lock);
                 }
             }
-            for j in 0..reference.saturating_sub(6) {
-                if code[j] & 0xf8 != 0x48 || code[j + 1] != 0x8d || code[j + 2] & 0xc7 != 5 {
-                    continue;
+
+            if released {
+                if found.is_some() && found != Some(lock) {
+                    return None;
                 }
-                let lock = relative(&code, target, j + 3, j + 7)?;
-                if !inside(lock, base, size, size_of::<SRWLOCK>())
-                    || lock & 7 != 0
-                    || inside(lock, table as usize, size_of::<ImageTable>(), 1)
-                {
-                    continue;
-                }
-                let used = (j + 7..reference.saturating_sub(8)).any(|k| {
-                    let inline = code[k] == 0xf0
-                        && code[k + 1] == 0x48
-                        && code[k + 2] == 0x0f
-                        && code[k + 3] == 0xb1
-                        && code[k + 4] & 0xc7 == 5
-                        && relative(&code, target, k + 5, k + 9) == Some(lock);
-                    let called = code[j] == 0x48
-                        && code[j + 2] == 0x0d
-                        && k - j <= 32
-                        && code[k] == 0xe8
-                        && relative(&code, target, k + 1, k + 5) == Some(shared);
-                    inline || called
-                });
-                if used {
-                    if found.is_some() && found != Some(lock) {
-                        return None;
-                    }
-                    found = Some(lock);
-                }
+                found = Some(lock);
             }
         }
-        found.map(|address| address as _)
     }
+    found.map(|address| address as _)
 }
 
 impl Registration {
@@ -745,13 +993,7 @@ impl Registration {
             // Resolve all fallible inputs before changing page protection.
             let insertion = if insert {
                 let (_, nt) = headers((*self.entry.get()).base).ok_or(ERROR_INVALID_DATA)?;
-                let directory = nt.OptionalHeader.DataDirectory[3];
-                Some(ImageEntry {
-                    base: (*self.entry.get()).base,
-                    image_size: (*self.entry.get()).image_size,
-                    exceptions: (*self.entry.get()).base + directory.VirtualAddress as usize,
-                    exception_size: directory.Size,
-                })
+                Some(image_entry((*self.entry.get()).base, &nt).ok_or(ERROR_INVALID_DATA)?)
             } else {
                 None
             };
@@ -878,13 +1120,13 @@ pub(crate) unsafe fn register(
         let remove_node = export!("RtlRbRemoveNode", RemoveNode);
         let hash = export!("RtlHashUnicodeString", HashName);
         let _guard = LoaderGuard::acquire(lock, unlock)?;
-        let peb: usize;
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, preserves_flags, readonly));
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!("ldr {}, [x18, #0x60]", out(reg) peb, options(nostack, preserves_flags, readonly));
-        let ldr = read::<usize>(peb + 0x18).ok_or(ERROR_NOT_SUPPORTED)?;
-        let live_entry = find_entry(ldr + 0x10, ntdll as usize).ok_or(ERROR_NOT_SUPPORTED)?;
+        let current_peb = export!(
+            "RtlGetCurrentPeb",
+            unsafe extern "system" fn() -> *mut core::ffi::c_void
+        );
+        let peb = current_peb() as usize;
+        let ldr = read::<usize>(peb + 3 * size_of::<usize>()).ok_or(ERROR_NOT_SUPPORTED)?;
+        let live_entry = find_entry(load_head(ldr), ntdll as usize).ok_or(ERROR_NOT_SUPPORTED)?;
         let entry = read::<LdrEntry>(live_entry).ok_or(ERROR_NOT_SUPPORTED)?;
         let (nt_address, native) = headers(ntdll as usize).ok_or(ERROR_NOT_SUPPORTED)?;
         if entry.image_size != native.OptionalHeader.SizeOfImage
@@ -992,15 +1234,15 @@ pub(crate) unsafe fn register(
             ptr::addr_of_mut!((*registration.entry.get()).hash),
         );
         append(
-            (ldr + 0x10) as _,
+            (load_head(ldr)) as _,
             ptr::addr_of_mut!((*registration.entry.get()).load),
         );
         append(
-            (ldr + 0x20) as _,
+            (load_head(ldr) + size_of::<List>()) as _,
             ptr::addr_of_mut!((*registration.entry.get()).memory),
         );
         append(
-            (ldr + 0x30) as _,
+            (load_head(ldr) + 2 * size_of::<List>()) as _,
             ptr::addr_of_mut!((*registration.entry.get()).init),
         );
         registration.registered.set(true);
@@ -1086,13 +1328,38 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn relative_targets_and_ranges_are_checked() {
-        let instruction = [0xe8, 0xfb, 0xff, 0xff, 0xff];
-        assert_eq!(relative(&instruction, 0x1000, 1, 5), Some(0x1000));
-        assert_eq!(relative(&instruction[..4], 0x1000, 1, 5), None);
-        assert!(inside(0x1008, 0x1000, 16, 8));
-        assert!(!inside(0x1009, 0x1000, 16, 8));
-        assert!(!inside(usize::MAX, 0x1000, 16, 8));
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg_attr(
+        miri,
+        ignore = "iced-x86 needs permissive provenance and Tree Borrows; checked separately"
+    )]
+    fn decoded_branches_and_memory_operands_preserve_targets() {
+        let code = [
+            0xe8, 0xfb, 0xff, 0xff, 0xff, 0x48, 0x8d, 0x05, 0x34, 0x12, 0, 0,
+        ];
+        let mut decoder = Decoder::with_ip(64, &code, 0x1000, DecoderOptions::NONE);
+        assert_eq!(call_target(&decoder.decode()), Some(0x1000));
+        assert_eq!(memory_address(&decoder.decode()), Some(0x2240));
+        let decoder = Decoder::with_ip(
+            32,
+            &[0x68, 0x34, 0x12, 0, 0, 0xe8, 0, 0, 0, 0],
+            0x1000,
+            DecoderOptions::NONE,
+        );
+        let code: Vec<_> = decoder.into_iter().collect();
+        #[cfg(target_arch = "x86")]
+        assert_eq!(lock_argument(&code, 1), Some(0x1234));
+        assert_eq!(call_target(&code[1]), Some(0x100a));
+        let code: Vec<_> = Decoder::with_ip(
+            32,
+            &[
+                0xba, 0x34, 0x12, 0, 0, 0xb8, 17, 0, 0, 0, 0xf0, 0x0f, 0xb1, 0x0a,
+            ],
+            0x1000,
+            DecoderOptions::NONE,
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(lock_memory(&code, 2), Some(0x1234));
     }
 }

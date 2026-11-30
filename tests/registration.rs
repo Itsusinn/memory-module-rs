@@ -159,10 +159,12 @@ fn build_fixture(path: &Path, variant: Option<&str>) {
         "-Cpanic=abort",
         "-Copt-level=2",
     ]);
-    rustc.arg(format!(
-        "--target={}-pc-windows-msvc",
-        std::env::consts::ARCH
-    ));
+    let target = match std::env::consts::ARCH {
+        "x86" => "i686-pc-windows-msvc",
+        "aarch64" => "aarch64-pc-windows-msvc",
+        _ => "x86_64-pc-windows-msvc",
+    };
+    rustc.arg(format!("--target={target}"));
     if variant != Some("static_tls") {
         rustc.arg("-Clink-arg=/ENTRY:DllMain");
     }
@@ -252,18 +254,21 @@ fn ordinary_dll_registration_and_legacy_loading() {
         let query: unsafe extern "C" fn() -> *mut c_void =
             std::mem::transmute(MemoryGetProcAddress(first, c"FixtureOwner".as_ptr().cast()));
         assert_eq!(query(), base);
-        let entry = MemoryGetProcAddress(first, c"DllMain".as_ptr());
-        assert!(!entry.is_null());
-        let mut unwind_base = 0;
-        assert!(
-            !windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry(
-                entry as _,
-                &mut unwind_base,
-                std::ptr::null_mut()
-            )
-            .is_null()
-        );
-        assert_eq!(unwind_base as *mut c_void, base);
+        #[cfg(not(target_arch = "x86"))]
+        {
+            let entry = MemoryGetProcAddress(first, c"DllMain".as_ptr());
+            assert!(!entry.is_null());
+            let mut unwind_base = 0;
+            assert!(
+                !windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry(
+                    entry as _,
+                    &mut unwind_base,
+                    std::ptr::null_mut()
+                )
+                .is_null()
+            );
+            assert_eq!(unwind_base as *mut c_void, base);
+        }
         let ntdll = GetModuleHandleW(windows_sys::w!("ntdll.dll"));
         let lookup: unsafe extern "system" fn(*const c_void, *mut *mut c_void) -> *mut c_void =
             std::mem::transmute(

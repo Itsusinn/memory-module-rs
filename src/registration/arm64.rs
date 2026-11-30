@@ -1,44 +1,84 @@
-// Adapted from the Windows ARM64 instruction and unwind formats.
 // This file is subject to MPL-2.0. See LICENSE.
 
-fn signed(value: u32, bits: u32) -> isize {
-    ((value as i32) << (32 - bits) >> (32 - bits)) as isize
+use yaxpeax_arch::{Decoder, U8Reader};
+use yaxpeax_arm::armv8::a64::{InstDecoder, Instruction, Opcode, Operand, SizeCode};
+
+fn decode(word: u32) -> Option<Instruction> {
+    InstDecoder::default()
+        .decode(&mut U8Reader::new(&word.to_le_bytes()))
+        .ok()
 }
 
 pub(super) fn branch(instruction: u32, pc: usize) -> Option<usize> {
-    (instruction & 0xfc00_0000 == 0x9400_0000)
-        .then(|| pc.wrapping_add_signed(signed(instruction & 0x03ff_ffff, 26) * 4))
+    let instruction = decode(instruction)?;
+    match (instruction.opcode, instruction.operands[0]) {
+        (Opcode::BL, Operand::PCOffset(offset)) => Some(pc.wrapping_add_signed(offset as isize)),
+        _ => None,
+    }
 }
 
 pub(super) fn address(adrp: u32, add: u32, pc: usize) -> Option<(u32, usize)> {
-    if adrp & 0x9f00_0000 != 0x9000_0000
-        || add & 0xffc0_0000 != 0x9100_0000
-        || (add >> 5) & 31 != adrp & 31
-    {
-        return None;
+    let page = decode(adrp)?;
+    let add = decode(add)?;
+    match (page.opcode, page.operands, add.opcode, add.operands) {
+        (
+            Opcode::ADRP,
+            [
+                Operand::Register(SizeCode::X, source),
+                Operand::PCOffset(offset),
+                ..,
+            ],
+            Opcode::ADD,
+            [
+                Operand::RegisterOrSP(SizeCode::X, destination),
+                Operand::RegisterOrSP(SizeCode::X, base),
+                Operand::Immediate(displacement),
+                ..,
+            ],
+        ) if source == base => Some((
+            u32::from(destination),
+            (pc & !0xfff)
+                .wrapping_add_signed(offset as isize)
+                .wrapping_add(displacement as usize),
+        )),
+        _ => None,
     }
-    let displacement = ((adrp >> 29) & 3) | ((adrp >> 5) & 0x7ffff) << 2;
-    let page = (pc & !0xfff).wrapping_add_signed(signed(displacement, 21) * 4096);
-    Some((add & 31, page.wrapping_add(((add >> 10) & 0xfff) as usize)))
 }
 
 pub(super) fn acquire(code: &[u32], register: u32) -> bool {
     let Some([value, zero, cas]) = code.first_chunk::<3>() else {
         return false;
     };
-    // MOVZ xT, #17; MOVZ xS, #0; CASA xS, xT, [lock].
-    value & !31 == 0xd280_0220
-        && zero & !31 == 0xd280_0000
-        && cas & 0xffe0_fc00 == 0xc8e0_7c00
-        && (cas >> 5) & 31 == register
-        && cas & 31 == value & 31
-        && (cas >> 16) & 31 == zero & 31
+    let (Some(value), Some(zero), Some(cas)) = (decode(*value), decode(*zero), decode(*cas)) else {
+        return false;
+    };
+    matches!(
+        (value.opcode, value.operands, zero.opcode, zero.operands, cas.opcode, cas.operands),
+        (
+            Opcode::MOVZ,
+            [Operand::Register(SizeCode::X, target), Operand::ImmShift(17, 0), ..],
+            Opcode::MOVZ,
+            [Operand::Register(SizeCode::X, expected), Operand::ImmShift(0, 0), ..],
+            Opcode::CAS(2),
+            [Operand::Register(SizeCode::X, comparison), Operand::Register(SizeCode::X, replacement), Operand::RegPreIndex(lock, 0, false), ..],
+        ) if target == replacement && expected == comparison && u32::from(lock) == register
+    )
 }
 
 pub(super) fn release(code: &[u32], pc: usize, register: u32, target: usize) -> bool {
-    code.first_chunk::<2>().is_some_and(|[mov, call]| {
-        *mov == 0xaa00_03e0 | (register << 16) && branch(*call, pc + 4) == Some(target)
-    })
+    let Some([mov, call]) = code.first_chunk::<2>() else {
+        return false;
+    };
+    let Some(instruction) = decode(*mov) else {
+        return false;
+    };
+    matches!(
+        (instruction.opcode, instruction.operands),
+        (
+            Opcode::ORR,
+            [Operand::Register(SizeCode::X, 0), Operand::Register(SizeCode::X, 31), Operand::RegShift(yaxpeax_arm::armv8::a64::ShiftStyle::LSL, 0, SizeCode::X, source), ..],
+        ) if u32::from(source) == register
+    ) && branch(*call, pc + 4) == Some(target)
 }
 
 #[cfg(test)]

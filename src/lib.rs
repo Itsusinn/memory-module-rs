@@ -16,14 +16,14 @@ mod loader;
 #[cfg(all(
     feature = "module-registration",
     not(all(
-        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"),
         target_env = "msvc"
     ))
 ))]
-compile_error!("module-registration requires x86_64 or aarch64 Windows MSVC");
+compile_error!("module-registration requires x86, x86_64 or aarch64 Windows MSVC");
 #[cfg(all(
     feature = "module-registration",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"),
     target_env = "msvc"
 ))]
 mod registration;

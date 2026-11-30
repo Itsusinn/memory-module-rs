@@ -25,8 +25,10 @@ jobs:
         run: cargo +stable test --all-features
       - name: Test without module registration
         run: cargo +stable test --no-default-features
-      - name: Test 32-bit Rust code
-        run: cargo +stable test --target i686-pc-windows-msvc --no-default-features --lib
+      - name: Check 32-bit Windows
+        run: cargo +stable clippy --target i686-pc-windows-msvc --all-targets --all-features -- -D warnings
+      - name: Test 32-bit DLL loading and registration
+        run: cargo +stable test --target i686-pc-windows-msvc --all-features
 
   arm64:
     runs-on: windows-11-arm
@@ -50,6 +52,13 @@ jobs:
       - name: Check 64-bit Rust memory operations
         run: cargo +nightly miri test --lib --all-features --target x86_64-pc-windows-msvc
       - name: Check 32-bit Rust memory operations
-        run: cargo +nightly miri test --lib --no-default-features --target i686-pc-windows-msvc
+        run: cargo +nightly miri test --lib --all-features --target i686-pc-windows-msvc
       - name: Check ARM64 Rust memory operations
         run: cargo +nightly miri test --lib --all-features --target aarch64-pc-windows-msvc
+      # iced-x86 stores input pointers as integers internally.
+      - name: Check x86 decoders with exposed provenance
+        env:
+          MIRIFLAGS: -Zmiri-permissive-provenance -Zmiri-tree-borrows
+        run: |
+          cargo +nightly miri test --lib --all-features --target x86_64-pc-windows-msvc decoded_branches_and_memory_operands_preserve_targets -- --ignored
+          cargo +nightly miri test --lib --all-features --target i686-pc-windows-msvc decoded_branches_and_memory_operands_preserve_targets -- --ignored
