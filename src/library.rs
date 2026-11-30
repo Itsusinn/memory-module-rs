@@ -10,6 +10,7 @@ use std::{
     io,
     mem::{size_of, transmute_copy},
     ops::Deref,
+    panic::AssertUnwindSafe,
     ptr::NonNull,
 };
 use windows_sys::Win32::Foundation::ERROR_RESOURCE_NAME_NOT_FOUND;
@@ -27,7 +28,9 @@ use windows_sys::Win32::Foundation::ERROR_RESOURCE_NAME_NOT_FOUND;
 /// requires_send::<memory_module::Library>();
 /// ```
 pub struct Library {
-    handle: NonNull<crate::loader::Module>,
+    // Registration is complete before this handle is returned. Shared queries
+    // only read image metadata, and teardown requires exclusive ownership.
+    handle: AssertUnwindSafe<NonNull<crate::loader::Module>>,
 }
 
 /// A numeric or UTF-8 resource identifier. Names are converted to UTF-16.
@@ -95,7 +98,9 @@ impl Library {
 
     fn from_handle(handle: crate::HMEMORYMODULE) -> io::Result<Self> {
         NonNull::new(handle.cast_mut().cast())
-            .map(|handle| Self { handle })
+            .map(|handle| Self {
+                handle: AssertUnwindSafe(handle),
+            })
             .ok_or_else(io::Error::last_os_error)
     }
 
@@ -200,7 +205,15 @@ impl<T: Copy> Deref for Symbol<'_, T> {
 impl std::fmt::Debug for Library {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Library")
-            .field("handle", &self.handle)
+            .field("handle", &*self.handle)
             .finish()
     }
+}
+
+#[test]
+fn library_and_borrowed_symbols_are_unwind_safe() {
+    fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+
+    check::<Library>();
+    check::<Symbol<'_, *const u8>>();
 }
